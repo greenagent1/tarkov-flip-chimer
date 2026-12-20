@@ -15,7 +15,16 @@ Leave this Windows console running while you raid or step away. It checks Escape
 
 **[Download the latest ZIP](https://github.com/greenagent1/tarkov-flip-chimer/releases/latest)** · Extract it, open `run.bat` and choose a mode. No key or INI edits needed for the free PvP and PvE feeds.
 
+## When to use it
+
+- **Restock near market lows.** Take ComTac VI and Meldonin into most raids? Use `Bp10` in the adaptive profile to catch prices near the bottom of their recent range.
+- **Make each flea slot count.** You have GPUs, moonshine and filters in your stash but only one free slot. If GPUs are 12% above average while the rest are at typical prices, check the proceeds after fees before deciding what to list first.
+- **Plan crafts.** Watch for discounts on sugar and water filters, then set a separate sell alert for the moonshine you produce.
+- **Watch both sides of a flip.** Set two targets for the same Razor HD, for example a buy below ₽180,000 and a sale above ₽220,000. Check fees and available listings before trading.
+
 ![PvE watchlist with buy alerts for Water filter and Meds](docs/images/pve.png)
+
+[How the monitor works and what to know about bans](#can-i-get-banned-for-using-it)
 
 ## Quick start
 
@@ -29,8 +38,8 @@ Copy a profile from `examples` next to `run.bat` **without renaming it**. Back u
 
 | Goal | Example | Filename |
 |---|---|---|
-| Restock armor, headsets and meds near recent lows. Track a scope in both directions for flips. | [Adaptive PvP](examples/config.pvp.ini) | `config.pvp.ini` |
-| Buy hideout and crafting supplies, then watch output prices and choose which loot to sell with limited slots. | [PvE](examples/config.pve.ini) | `config.pve.ini` |
+| Rolling buy and sell targets for gear, meds and loot. | [Adaptive PvP](examples/config.pvp.ini) | `config.pvp.ini` |
+| Percentage targets for hideout supplies, crafts and loot. | [PvE](examples/config.pve.ini) | `config.pve.ini` |
 | Follow seasonal gear and supplies with independent targets. | [Season](examples/config.pvps.ini) | `config.pvps.ini` |
 | Preview two columns with intentionally easy visual alerts and muted audio. | [Display demo](examples/demo/config.pvp.ini) | `config.pvp.ini` in a fresh copy |
 
@@ -43,11 +52,17 @@ avgSource = avg24h
 alert = B10%
 ```
 
+## Can I get banned for using it?
+
+The monitor runs independently, even with Tarkov closed. It fetches prices from [tarkov.dev](https://tarkov.dev) and optionally [Tarkov Market](https://tarkov-market.com) with a provider key. Your watchlist and thresholds are processed locally.
+
+It never asks for game credentials, attaches to the Tarkov process, reads or modifies game memory, or simulates keystrokes or clicks. It displays prices in its own console and plays a chime. You make every purchase and sale yourself.
+
+This is an independent project. We have no confirmation of official approval from Battlestate Games and cannot guarantee that you won’t be banned.
+
 ## FAQ
 
 **Why is the in-game price different?** Public feeds are snapshots. Polling, provider delays, variants and disappearing listings all matter. An alert cannot guarantee a fill or profit.
-
-**What does the app access?** It downloads external market data and matches names locally. An optional Tarkov Market key adds a second source and weekly averages. No game credentials, game memory access, client automation or transactions. This independent project has no official endorsement or ban guarantee.
 
 **Why does Target show 0/20?** A rolling rule needs more price changes. Enable logging to carry recent observations across restarts. Fixed and percentage rules can work immediately.
 
