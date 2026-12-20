@@ -2,8 +2,12 @@
 
 ## 2.2.1
 
-- Mode examples now use the filenames the launcher reads. Copy them beside `run.bat` without renaming. The separate `examples/demo/` folder holds the alternate PvP display profile.
-- Added a PvE screenshot to both guides and a regression test for profile selection.
+- Use tarkov.dev `lastScan` for quote age and source selection, falling back to `updated` if the scan timestamp is unavailable.
+- Copy any profile from `examples/` beside `run.bat` without renaming. The launcher recognizes mode labels in filenames and offers a choice when several profiles match.
+- Gave each mode a distinct watchlist and aligned the two-column examples by buy and sell direction.
+- Fixed free PvP Season lookup, added single-key profile selection and an optional Windows shortcut.
+- Added screenshots of free PvP and dual-source PvE, plus tests for profile selection and timestamp handling.
+- Kept the crafting example on daily targets when a Tarkov Market key is added.
 
 ## 2.2.0
 
