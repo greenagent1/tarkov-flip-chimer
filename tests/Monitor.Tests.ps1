@@ -11,6 +11,79 @@ Describe 'Configuration' {
             $check.valid | Should -BeTrue -Because ($check.errors -join ',')
         }
     }
+    It 'loads each example after copying it without renaming' {
+        foreach ($file in Get-ChildItem "$root/examples/*.ini") {
+            $profiles = (New-Item -ItemType Directory "$TestDrive/$($file.BaseName)").FullName
+            $market = $file.Name.Split('.')[1]
+            if ($market -ne 'pvp') { Set-Content "$profiles/config.pvp.ini" sentinel }
+            Copy-Item -LiteralPath $file.FullName -Destination $profiles
+            Resolve-ConfigName $profiles $market | Should -Be $file.Name
+        }
+    }
+    It 'matches only one distinct mode token and skips backup files' {
+        Get-ProfileMode 'my-PVE_gear.ini' | Should -Be pve
+        Get-ProfileMode 'pve.ini' | Should -Be pve
+        Get-ProfileMode 'loot.pvps.ini' | Should -Be pvps
+        Get-ProfileMode 'pvpsales.ini' | Should -BeNullOrEmpty
+        Get-ProfileMode 'config.pvp.bak.ini' | Should -BeNullOrEmpty
+        Get-ProfileMode 'config.pvp.pve.ini' | Should -BeNullOrEmpty
+    }
+    It 'prioritizes personal profiles and lets the menu select another' {
+        $profiles = (New-Item -ItemType Directory "$TestDrive/menu").FullName
+        Copy-Item "$root/examples/*.ini" $profiles
+        Resolve-ConfigName $profiles pvp | Should -Be config.pvp.adaptive.ini
+        Set-Content "$profiles/config.pvp.ini" sentinel
+        Resolve-ConfigName $profiles pvp | Should -Be config.pvp.ini
+        Mock Read-ProfileKey { [char]'3' }
+        Resolve-ConfigName $profiles pvp -ChooseProfile | Should -Be config.pvp.two-columns.ini
+        Mock Read-ProfileKey { [char]13 }
+        Resolve-ConfigName $profiles pvp -ChooseProfile | Should -Be config.pvp.ini
+        Get-Content "$profiles/config.pvp.ini" | Should -Be sentinel
+    }
+    It 'takes the second profile immediately without prefilled input' {
+        Mock Read-ProfileKey { [char]'2' }
+        Mock Read-Host { throw 'Unexpected line prompt' }
+        Read-ProfileNumber 2 | Should -Be 2
+        Should -Invoke Read-ProfileKey -Times 1 -Exactly
+    }
+    It 'selects the second PvE file with a single 2 in the nested menu' {
+        $folder = (New-Item -ItemType Directory "$TestDrive/pve-menu").FullName
+        Set-Content "$folder/config.pve.ini" first
+        Set-Content "$folder/config.pve.tm.ini" second
+        Mock Read-ProfileKey { [char]'2' }
+        Mock Read-Host { throw 'No prefilled text prompt' }
+        Resolve-ConfigName $folder pve -ChooseProfile | Should -Be config.pve.tm.ini
+        Should -Invoke Read-ProfileKey -Times 1 -Exactly
+    }
+    It 'accepts multi-digit profile numbers in larger menus' {
+        Mock Read-Host { '12' }
+        Read-ProfileNumber 12 | Should -Be 12
+    }
+    It 'uses the seasonal feed before legacy paths without mixing markets' {
+        $feeds = @(Get-FreeFeedNames pvps)
+        $feeds[0] | Should -Be 'pvp-season'
+        $feeds | Should -Not -Contain 'regular'
+        Get-FreeFeedNames pvp | Should -Be regular
+        Get-FreeFeedNames pve | Should -Be pve
+    }
+    It 'keeps market lists distinct and balances buy and sell panels' {
+        $queries = @{}
+        foreach ($exampleFile in (Get-ChildItem "$root/examples/*.ini").Name) {
+            $ini = Read-IniFile "$root/examples/$exampleFile"
+            $side = 'B'
+            $rows = @{ B=0; S=0 }
+            foreach ($section in $ini.Keys) {
+                if ($section -eq 'Column.Break') { $side = 'S' }
+                if ($section -match '^(Item|Separator)\.') { $rows[$side]++ }
+                if ($section -notmatch '^Item\.') { continue }
+                $item = $ini[$section]
+                if ($queries.ContainsKey($item.query)) { $queries[$item.query] | Should -Be $exampleFile }
+                $queries[$item.query] = $exampleFile
+                if ($exampleFile -like 'config.pvp.*.ini') { $item.alert.Substring(0,1) | Should -Be $side }
+            }
+            if ($exampleFile -like 'config.pvp.*.ini') { $rows.S | Should -Be $rows.B }
+        }
+    }
     It 'preserves hex colors and reads legacy comments and bare buy values' {
         $file = "$TestDrive/legacy.ini"
         @('[General]','[Separator.H]','color=#aabbcc ; ink','[Item.A]','query=X # old','alert=100') | Set-Content $file
@@ -49,6 +122,60 @@ Describe 'Quotes' {
         (Merge-PriceSources $m $f).source | Should -Be free
         $f.price='bad'
         Merge-PriceSources $m $f | Should -BeNullOrEmpty
+    }
+    It 'shows the age of the last free market scan even after an item update' {
+        Mock Invoke-CachedJsonGet {
+            if ($Uri -like '*/items_en') { return @{Status='ok';Data=@{data=@{'x Name'='Example'}}} }
+            return @{Status='ok';Data=@{data=@{items=@{x=@{
+                lastLowPrice=40000;lastScan='2026-12-07T11:58:05Z';updated='2026-12-20T08:58:02Z'
+            }}}}}
+        }
+        $quote = Get-TarkovItemsAllFree 'pvp-season'
+        $quote.price | Should -Be 40000
+        $now = [datetimeoffset]::Parse('2026-12-20T12:00:00Z').UtcDateTime
+        Format-UpdatedAgo (Get-QuoteTime $quote) $now | Should -Be '13d ago'
+        (Merge-PriceSources $null $quote).updated | Should -Be (Get-QuoteTime $quote)
+    }
+    It 'keeps the paid price when only the free catalog timestamp is newer' {
+        $json = '{"data":{"items":{"x":{"lastLowPrice":80,"avg24hPrice":75,"lastScan":"2026-01-01T00:30:00Z","updated":"2026-01-01T02:00:00Z"}}}}'
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            $feed = [System.Text.Json.JsonSerializer]::Deserialize($json,[DevFeed],[System.Text.Json.JsonSerializerOptions]$null)
+        } else { $feed = ConvertFrom-JsonCompat $json }
+        $free = ConvertTo-FreeQuote $feed.data.items['x'] 'X'
+        $paid = @{price=70;avg24hPrice=65;updated='2026-01-01T01:00:00Z'}
+        $merged = Merge-PriceSources $paid $free
+        $merged.source | Should -Be paid
+        $merged.price | Should -Be 70
+        $merged.avg24hPrice | Should -Be 65
+        $merged.updated | Should -Be $paid.updated
+        $single = Merge-PriceSources $null $free
+        $single.updated | Should -Be (ConvertTo-UpdatedDateTime '2026-01-01T00:30:00Z')
+    }
+    It 'uses a fresher scan and compares time zones before breaking ties' {
+        $free = @{price=80;avg24hPrice=75;lastScan='2026-01-01T04:01:00+03:00';updated='2026-01-01T00:00:00Z'}
+        $paid = @{price=70;avg7daysPrice=90;updated='2026-01-01T01:00:00Z'}
+        $merged = Merge-PriceSources $paid $free
+        $merged.source | Should -Be free
+        $merged.avg24hPrice | Should -Be 75
+        $merged.avg7daysPrice | Should -Be 90
+        $merged.updated | Should -Be (ConvertTo-UpdatedDateTime '2026-01-01T01:01:00Z')
+        $free.lastScan = '2026-01-01T04:00:00+03:00'
+        (Merge-PriceSources $paid $free).source | Should -Be paid
+    }
+    It 'falls back to updated for missing, empty or invalid scans' {
+        $paid = @{price=70;updated='2026-01-01T01:00:00Z'}
+        $free = @{price=80;updated='2026-01-01T01:30:00Z'}
+        $now = [datetimeoffset]::Parse('2026-01-01T01:40:00Z').UtcDateTime
+        foreach ($scan in $null,'','bad-date') {
+            $free.lastScan = $scan
+            (Merge-PriceSources $paid $free).source | Should -Be free
+            Format-UpdatedAgo (Get-QuoteTime $free) $now | Should -Be '10m ago'
+        }
+        $free.Remove('lastScan')
+        Format-UpdatedAgo (Get-QuoteTime $free) $now | Should -Be '10m ago'
+        $free.updated = $null
+        Format-UpdatedAgo (Get-QuoteTime $free) $now | Should -Be ''
+        (Merge-PriceSources $paid $free).source | Should -Be paid
     }
     It 'prefers an exact match to a pricier variant' {
         $a = @(@{name='ABC';price=100},@{name='ABC Plus';price=500})
