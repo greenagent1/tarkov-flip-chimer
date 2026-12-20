@@ -22,3 +22,17 @@ desktop.ini
 *.suo
 *.user
 .claude/
+
+# Local histories, diagnostics, credentials and backups
+*.log
+*.jsonl
+*.bak*
+*.lnk
+.env*
+debug-console*.txt
+*.ini
+!config.example.ini
+!/examples/pvp.ini
+!/examples/pve.ini
+!/examples/pvps.ini
+!/examples/demo.ini

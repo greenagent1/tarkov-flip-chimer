@@ -3,9 +3,12 @@
 param(
     [ValidateSet('pvp','pve','pvps','default')]
     [string]$Mode = 'pvp',
-    [switch]$ChooseMode
+    [switch]$ChooseMode,
+    [switch]$LibraryOnly,
+    [switch]$Once
 )
 
+if (-not ('PriceWindow' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -106,6 +109,7 @@ public class WinConsole {
     [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
 }
 '@
+}
 
 function Disable-ConsoleQuickEdit {
     try {
@@ -345,10 +349,20 @@ function Format-Price {
     return '{0:N0}' -f $Value
 }
 
+function Resolve-AverageSource {
+    param([string]$Source, [bool]$Free)
+    if (!$Source) { $Source = 'avg7d' }
+    if ($Free -and ($Source -eq 'avg7d' -or $Source -match '^-?\d+\.\d+$')) { return 'avg24h' }
+    return $Source
+}
+
 function Get-RefAvg {
     # Якорь, от которого считается diff и порог: avg24h | avg7d | вес 0..1
     # между ними | фиксированная цена числом.
     param([string]$AvgSource, [long]$Avg24h, [long]$Avg7d)
+    if ($AvgSource -match '^-?\d+\.\d+$' -and
+        (($Avg24h -le 0 -and [double]$AvgSource -ne 0) -or
+         ($Avg7d -le 0 -and [double]$AvgSource -ne 1))) { return $null }
     if     ($AvgSource -eq 'avg24h') { return [long]$Avg24h }
     elseif ($AvgSource -eq 'avg7d')  { return [long]$Avg7d  }
     elseif ($AvgSource -match '^-?\d+\.\d+$') {
@@ -360,12 +374,6 @@ function Get-RefAvg {
 }
 
 # ── скользящая история цен: основа для перцентильных порогов ──────────────
-# Фиксированный процент от среднего живёт ровно до тех пор, пока предмет не
-# начал дрейфовать вайпом: на майском логе (53 предмета, 23 дня) он уезжает
-# от заданной частоты алертов на 9.2 п.п. и в четверти предмето-недель либо
-# молчит, либо не выключается. Перцентиль по собственной недавней истории
-# предмета держит 3.9 п.п. и переживает дрейф в обе стороны, потому что
-# распределение пересчитывается на свежем окне.
 $script:priceHistory = @{}      # label -> List[{ price; avg24h; avg7d; t }]
 $script:histPoints   = 60       # сколько последних СМЕН цены держим
 $script:histMaxDays  = 7        # и не старше стольких суток
@@ -456,7 +464,7 @@ function Initialize-PriceHistory {
             else { $e = $serializer.Deserialize($line, [PriceFrame]) }
             if ($e.gameMode -and $e.gameMode -ne $GameMode) { continue }
             $t = [datetimeoffset]::Parse($e.time, [cultureinfo]::InvariantCulture).LocalDateTime
-            if ($t -lt $cutoff) { continue }
+            if ($t -lt $cutoff -or $t -gt [datetime]::Now) { continue }
         } catch { continue }
         foreach ($it in $e.items) {
             if ($script:paidOnly -and $it.source -eq 'free') { continue }
@@ -534,8 +542,8 @@ function Get-TarkovItemsAll {
         return ConvertFrom-JsonCompat $json
     }
     catch {
-        $script:lastBulkError = $_.Exception.Message
-        Write-Warning "  Bulk API error: $_"
+        $script:lastBulkError = 'Check connectivity, API access and response format'
+        Write-Warning $script:lastBulkError
         return $null
     }
 }
@@ -572,10 +580,11 @@ function Get-TarkovItemsAllFree {
             $id  = $kv.Key
             $it  = $kv.Value
             $low = $it['lastLowPrice']
-            if ($null -eq $low -or [long]$low -le 0) { continue }   # not tradeable on flea
+            if ($low -notmatch '^[1-9]\d*$') { continue }   # not tradeable on flea
             $name = $names["$id Name"]
             if (-not $name) { $name = $it['normalizedName'] }
             $built.Add([PSCustomObject]@{
+                source        = 'free'
                 id            = $id
                 name          = $name
                 shortName     = $names["$id ShortName"]
@@ -610,6 +619,13 @@ function ConvertTo-UpdatedDateTime {
 
 function Merge-PriceSources {
     param($PaidItem, $FreeItem)
+    foreach ($item in $PaidItem, $FreeItem) {
+        $valid = 0L
+        if (-not [long]::TryParse([string]$item.price, [ref]$valid) -or $valid -le 0) {
+            if ($item -eq $PaidItem) { $PaidItem = $null }
+            else { $FreeItem = $null }
+        }
+    }
     if ($null -eq $PaidItem -and $null -eq $FreeItem) { return $null }
     if ($null -eq $FreeItem) {
         return [PSCustomObject]@{
@@ -922,6 +938,69 @@ function Write-SeparatorRow {
     Write-DebugRaw -Text $text -NoNewline:$NoNewline
 }
 
+function Resolve-ConfigName {
+    param($scriptDir, $gameMode)
+    $candidates = @('config.pvp.ini', 'config.ini')
+    if ($gameMode -ne 'pvp') { $candidates = @("config.$gameMode.ini") + $candidates }
+    $configName = $candidates | Where-Object {
+        Test-Path -LiteralPath (Join-Path $scriptDir $_) -PathType Leaf
+    } | Select-Object -First 1
+        if ($configName) { return $configName }
+    if (Test-Path -LiteralPath (Join-Path $scriptDir 'config.example.ini') -PathType Leaf) {
+        return 'config.example.ini'
+    }
+}
+
+function Update-AlertState {
+    param([hashtable]$State, [string]$Section, [bool]$Triggered)
+    $entered = $Triggered -and -not $State.ContainsKey($Section)
+    if ($Triggered) { $State[$Section] = $true }
+    else { $State.Remove($Section) }
+    return $entered
+}
+
+function Get-AlertDecision {
+    param([string]$Value, [string]$Direction, [long]$Price, $Anchor, [string]$Label,
+          [string]$AvgSource, [string]$Premium, [datetime]$At = [datetime]::Now)
+    $buy = $Direction -eq 'B'
+    $target = $null
+    $note = ''
+    $fixed = 0L
+    $calculated = $true
+    if ($Value -match '^p(\d+(?:\.\d+)?)$' -and [double]$Matches[1] -gt 0 -and [double]$Matches[1] -lt 100) {
+        $q = [double]$Matches[1]
+        $history = $script:priceHistory[$Label]
+        $cutoff = $At.AddDays(-$script:histMaxDays)
+        while ($history.Count -gt 0 -and $history[0].t -lt $cutoff) { $history.RemoveAt(0) }
+        $need = Get-PercentileMinObs $q
+        $have = [int]$history.Count
+        if ($script:adaptivePrices) {
+            if ($have -ge $need) {
+                $target = [PriceWindow]::Target($history.price, $script:histPoints, $q, $buy)
+                if (-not $buy -and $Anchor -gt 0 -and $Premium -match '^\d+(?:\.\d+)?$') {
+                    $target = [Math]::Max($target, [long]($Anchor * (1 + [double]$Premium / 100)))
+                }
+            }
+        } elseif ($Anchor -gt 0) {
+            $pv = Get-ResidualPercentile $Label $q $AvgSource ([ref]$have)
+            if ($null -ne $pv) { $target = [long]($Anchor * (1 + $pv / 100)) }
+        } else { $note = 'no avg' }
+        if (!$target -and !$note) { $note = "$have/$need" }
+    } elseif ($Value -match '^(\d+(?:\.\d+)?)%$') {
+        $pct = [double]$Matches[1]
+        if ($buy) { $pct = -$pct }
+        if ($Anchor -gt 0) { $target = [long]($Anchor * (1 + $pct / 100)) }
+        else { $note = 'no avg' }
+    } elseif ($Value -match '^\d+$' -and [long]::TryParse($Value, [ref]$fixed) -and $fixed -gt 0) {
+        $target = $fixed
+        $calculated = $false
+    } else { $note = 'bad alert' }
+    $hit = $Price -gt 0 -and $target -gt 0 -and $(if ($buy) { $Price -lt $target } else { $Price -gt $target })
+    return @{ Target = $target; Triggered = $hit; Note = $note; Calculated = $calculated }
+}
+
+if ($LibraryOnly) { return }
+
 # ─── startup ──────────────────────────────────────────────────────────────────
 
 $scriptDir  = $PSScriptRoot
@@ -933,13 +1012,9 @@ $gameMode = if ($ChooseMode -or -not $PSBoundParameters.ContainsKey('Mode')) {
     $Mode.ToLowerInvariant()
 }
 
-$candidates = @('config.pvp.ini', 'config.ini')
-if ($gameMode -ne 'pvp') { $candidates = @("config.$gameMode.ini") + $candidates }
-$configName = $candidates | Where-Object {
-    Test-Path -LiteralPath (Join-Path $scriptDir $_) -PathType Leaf
-} | Select-Object -First 1
+$configName = Resolve-ConfigName $scriptDir $gameMode
 if (-not $configName) {
-    Write-Error "Missing configuration in $scriptDir. Tried: $($candidates -join ', ')"; exit 1
+    Write-Error "Missing configuration in $scriptDir"; exit 1
 }
 $configPath = Join-Path $scriptDir $configName
 Write-Host "Mode: $gameMode    Config: $configName"
@@ -951,7 +1026,7 @@ $dash = ([string][char]0x2500)
 $general = $ini['General']
 if (-not $general) { Write-Error "Missing [General] section in $configName"; exit 1 }
 $apiKey  = $general['apiKey']
-if ($general['checkIntervalSecs']) { $checkIntervalSec = [int]$general['checkIntervalSecs'] } else { $checkIntervalSec = 300 }
+if ($general['checkIntervalSecs'] -match '^[1-9]\d*$') { $checkIntervalSec = [int]$general['checkIntervalSecs'] } else { $checkIntervalSec = 300 }
 # Cap one fetch well below the cycle so a stalled request can't eat the interval;
 # a failed cycle renders the error and retries on the next tick.
 $fetchTimeoutSec = [Math]::Max(10, [Math]::Min(45, $checkIntervalSec - 5))
@@ -987,7 +1062,7 @@ if ($script:debugEnabled) {
 $useFree = ($apiKey -eq 'YOUR_API_KEY_HERE' -or -not $apiKey)
 
 # A fallback config may override the free feed for a different market.
-$configMode = if ($configName -eq 'config.ini') {
+$configMode = if ($configName -in 'config.ini','config.example.ini') {
     if ($general['gameMode']) { $general['gameMode'] } else { 'pvp' }
 } else {
     $configName.Split('.')[1]
@@ -1084,7 +1159,7 @@ function Start-PriceRequests {
     $script:marketRequest = $null
     if (-not $useFree) {
         try { $script:marketRequest = Start-MarketRequest $apiKey $gameMode $fetchTimeoutSec }
-        catch { Write-Warning "Could not start market request: $_" }
+        catch { Write-Warning "Could not start market request" }
     }
     if ($freeSourceEnabled) {
         try { Start-CachedJsonGet "https://json.tarkov.dev/$tarkovDevMode/items" }
@@ -1195,7 +1270,7 @@ function Wait-Cycle {
     }
 }
 
-$lastAlertedPrice = @{}
+$alertState = @{}
 $lastPrices       = @{}
 $cycleNo          = 0
 $lastDataStamp    = '--:--:--'
@@ -1228,11 +1303,11 @@ try {
         elseif ($freeSourceEnabled) {
             $freeResult = Get-TarkovItemsAllFree -TarkovDevMode $tarkovDevMode
             if ($freeResult -is [hashtable] -and $freeResult.Status -eq 'notfound') {
-                $freeSourceEnabled = $false
                 if ($useFree) {
                     $fetchError = "tarkov.dev no longer has $gameMode data, retrying next cycle"
                 }
                 else {
+                    $freeSourceEnabled = $false
                     Write-Warning "  tarkov.dev no longer has $gameMode data -- switching to paid-only."
                 }
             }
@@ -1240,13 +1315,16 @@ try {
                 $freeItems = $freeResult
             }
         }
+        if ($useFree -and -not $freeItems -and -not $fetchError) {
+            $fetchError = 'No usable tarkov.dev prices, retrying next cycle'
+        }
         if ($freeItems) {
             foreach ($f in $freeItems) { if ($f.id) { $freeById[$f.id] = $f } }
         }
 
         if (-not $fetchError -and -not $useFree) {
             $allItems = Get-TarkovItemsAll -ApiKey $apiKey -GameMode $gameMode -TimeoutSec $fetchTimeoutSec
-            if ($null -eq $allItems) {
+            if (-not $allItems) {
                 $fetchError = 'bulk fetch failed, retrying next cycle'
                 if ($script:lastBulkError) {
                     $why = $script:lastBulkError -replace '\s+', ' '
@@ -1280,9 +1358,7 @@ try {
                 $label     = if ($cfg['label']) { $cfg['label'] } else { $section -replace '^Item\.', '' }
                 $query     = $cfg['query']
                 $avgSource = if ($cfg['avgSource']) { $cfg['avgSource'] } else { 'avg7d' }
-                if ($useFree -and ($avgSource -eq 'avg7d' -or $avgSource -match '^-?\d+\.\d+$')) {
-                    $avgSource = 'avg24h'
-                }
+                $avgSource = Resolve-AverageSource $avgSource $useFree
                 $alertVal  = $cfg['alert']
 
                 $soundVal     = $cfg['sound']
@@ -1357,66 +1433,11 @@ try {
                 $diffVal   = if ($refAvg -and $refAvg -gt 0) { ($currentPrice - $refAvg) / $refAvg * 100.0 } else { $null }
                 $diffLabel = if ($null -ne $diffVal)         { '{0:+0.0;-0.0}%' -f $diffVal }                else { '' }
 
-                $triggered   = $false
-                $targetPrice = $null
-                $targetNote  = ''
-                $targetCalculated = $false
-
-                if ($alertVal -match '^[pP](\d+(?:\.\d+)?)$') {
-                    # Скользящий порог: alert = Bp10 значит «цена в 10% самых
-                    # дешёвых относительно якоря за последнее окно».
-                    $q  = [double]$Matches[1]
-                    $have = 0
-                    if ($script:adaptivePrices -and $q -gt 0 -and $q -lt 100) {
-                        $history = $script:priceHistory[$label]
-                        $cutoff = [datetime]::Now.AddDays(-$script:histMaxDays)
-                        while ($history.Count -gt 0 -and $history[0].t -lt $cutoff) { $history.RemoveAt(0) }
-                        $have = $history.Count
-                        $need = Get-PercentileMinObs $q
-                        if ($have -ge $need) {
-                            $targetPrice = [PriceWindow]::Target($history.price, $script:histPoints, $q, ($direction -eq 'B'))
-                            if ($direction -eq 'S' -and $refAvg -gt 0 -and $cfg['minPremiumPct'] -match '^\d+(?:\.\d+)?$') {
-                                $floor = [long]($refAvg * (1 + [double]$cfg['minPremiumPct'] / 100))
-                                $targetPrice = [Math]::Max([long]$targetPrice, $floor)
-                            }
-                        } else { $targetNote = "$have/$need" }
-                        if ($targetPrice -gt 0) {
-                            $targetCalculated = $true
-                            if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
-                            else { $triggered = $currentPrice -gt $targetPrice }
-                        }
-                    } else {
-                        $pv = Get-ResidualPercentile -Label $label -Percentile $q -AvgSource $avgSource -ValidCount ([ref]$have)
-                        if ($null -eq $pv -or -not $refAvg -or $refAvg -le 0) {
-                            $targetNote = if ($refAvg -gt 0) {
-                                "$([char]0x2014) $have/$(Get-PercentileMinObs -Percentile $q)"
-                            } else { 'no avg' }
-                        }
-                        else {
-                            $targetPrice = [long]($refAvg * (1.0 + $pv / 100.0))
-                            $targetCalculated = $true
-                            if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
-                            else                    { $triggered = $currentPrice -gt $targetPrice }
-                        }
-                    }
-                }
-                elseif ($alertVal -match '^(\d+(?:\.\d+)?)%$') {
-                    $pct = [double]$Matches[1]
-                    $targetCalculated = $true
-                    if ($direction -eq 'B') {
-                        $targetPrice = [long]($refAvg * (1.0 - $pct / 100.0))
-                        $triggered   = $currentPrice -lt $targetPrice
-                    }
-                    else {
-                        $targetPrice = [long]($refAvg * (1.0 + $pct / 100.0))
-                        $triggered   = $currentPrice -gt $targetPrice
-                    }
-                }
-                else {
-                    $targetPrice = [long]$alertVal
-                    if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
-                    else                    { $triggered = $currentPrice -gt $targetPrice }
-                }
+                $decision = Get-AlertDecision $alertVal $direction $currentPrice $refAvg $label $avgSource $cfg['minPremiumPct']
+                $triggered = $decision.Triggered
+                $targetPrice = $decision.Target
+                $targetNote = $decision.Note
+                $targetCalculated = $decision.Calculated
 
                 # Наблюдение копим отдельно и вливаем после цикла: иначе Buy-секция
                 # считала бы перцентиль без текущей точки, а Sell-секция того же
@@ -1468,22 +1489,11 @@ try {
                 }
 
                 # ── alert bookkeeping ────────────────────────────────────────────
+                $entered = Update-AlertState $alertState $section $triggered
                 if ($triggered) {
-                    $prev = $lastAlertedPrice[$section]
-                    if ($null -eq $prev) {
-                        $alerts += @{ Label = $label; Direction = $direction; Section = $section }
-                        if ($soundEnabled) { $freshAlerts += $label }
-                        $lastAlertedPrice[$section] = $currentPrice
-                    }
-                    elseif ($currentPrice -ne $prev) {
-                        $alerts += @{ Label = $label; Direction = $direction; Section = $section }
-                        $lastAlertedPrice[$section] = $currentPrice
-                    }
-                    else {
-                        $alerts += @{ Label = $label; Direction = $direction; Section = $section }
-                    }
+                    $alerts += @{ Label = $label; Direction = $direction; Section = $section }
+                    if ($entered -and $soundEnabled) { $freshAlerts += $label }
                 }
-                else { $lastAlertedPrice.Remove($section) }
             }
         }
 
@@ -1503,6 +1513,12 @@ try {
         }
 
         # ── render phase: clear screen, print everything in one burst ───
+        if ($Once) {
+            if ($fetchError) { throw $fetchError }
+            if (-not $rowsBySection.Count) { throw 'No matching quotes' }
+            $rowsBySection.Values | Select-Object label, currentPrice, targetPrice, triggered, source
+            break
+        }
         [Console]::Clear()
         Reset-DebugFrame
         $headerBase = "Tarkov Price Alert | $apiLabel | $($itemSections.Count) items"
