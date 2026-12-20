@@ -6,7 +6,7 @@
 
 Extract everything to a writable Windows folder. Run `run.bat` (prefers pwsh, otherwise powershell). Press 1 for PvP, 2 for PvE, 3 for PvP Season. Enter or two seconds selects PvP. Direct shortcuts accept `run.bat pvp`, `run.bat pve`, `run.bat pvps` or `run.bat default` (PvP). Set a shortcut icon to `tarkov-prices.ico`.
 
-The first existing file wins, with no merging or copying. PvE and Season try `config.pve.ini` or `config.pvps.ini` first. All modes then try `config.pvp.ini`, `config.ini`, `config.example.ini` in that order. Copy an example under the appropriate name and restart. Keep private files outside version control. INI is UTF-8. Sections and keys ignore case. Repeated sections merge and the last value wins. Semicolon or # starts a comment except in a hex color. Use a dot for decimals. True values are yes, true, on, 1 unless specified.
+The first existing file wins, with no merging or copying. PvE and Season try `config.pve.ini` or `config.pvps.ini` first. All modes then try `config.pvp.ini`, `config.ini`, `config.example.ini` in that order. For PvE, copy `examples/config.pve.ini` beside `run.bat` without renaming it, restart and press 2. A file named `pve.ini` is ignored. The demo in `examples/demo/` uses the PvP filename, so try it in a separate copy. Keep private files outside version control. INI is UTF-8. Sections and keys ignore case. Repeated sections merge and the last value wins. Semicolon or # starts a comment except in a hex color. Use a dot for decimals. True values are yes, true, on, 1 unless specified.
 
 ## [General]
 

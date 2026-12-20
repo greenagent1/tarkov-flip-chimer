@@ -6,10 +6,20 @@
 }
 Describe 'Configuration' {
     It 'validates every shipped INI without a key' {
-        foreach ($f in Get-ChildItem "$root/examples/*.ini","$root/config.example.ini") {
+        foreach ($f in Get-ChildItem "$root/examples/*.ini","$root/examples/demo/*.ini","$root/config.example.ini") {
             $check = & "$tools/Test-Config.ps1" $f.FullName -Public | ConvertFrom-Json
             $check.valid | Should -BeTrue -Because ($check.errors -join ',')
         }
+    }
+    It 'selects profiles copied unchanged alongside an existing PvP profile' {
+        $profiles = (New-Item -ItemType Directory "$TestDrive/profiles").FullName
+        foreach ($mode in 'pvp','pve','pvps') {
+            $name = "config.$mode.ini"
+            Copy-Item -LiteralPath "$root/examples/$name" -Destination $profiles
+            Resolve-ConfigName $profiles $mode | Should -Be $name
+        }
+        Resolve-ConfigName $profiles pvp | Should -Be config.pvp.ini
+        Resolve-ConfigName "$root/examples/demo" pvp | Should -Be config.pvp.ini
     }
     It 'preserves hex colors and reads legacy comments and bare buy values' {
         $file = "$TestDrive/legacy.ini"

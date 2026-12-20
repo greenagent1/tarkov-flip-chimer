@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+- Mode examples now use the filenames the launcher reads. Copy them beside `run.bat` without renaming. The separate `examples/demo/` folder holds the alternate PvP display profile.
+- Added a PvE screenshot to both guides and a regression test for profile selection.
+
 ## 2.2.0
 
 - Added a keyless first run, mode-specific examples and a silent display demo.

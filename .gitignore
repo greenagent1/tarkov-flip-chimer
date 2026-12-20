@@ -30,10 +30,10 @@ desktop.ini
 debug-console*.txt
 *.ini
 !config.example.ini
-!/examples/pvp.ini
-!/examples/pve.ini
-!/examples/pvps.ini
-!/examples/demo.ini
+!/examples/config.pvp.ini
+!/examples/config.pve.ini
+!/examples/config.pvps.ini
+!/examples/demo/config.pvp.ini
 /how-to-get-api-key.png
 /where-to-get-item-name.png
 *.ini.*

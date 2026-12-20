@@ -15,6 +15,8 @@ Leave this Windows console running while you raid or step away. It checks Escape
 
 **[Download the latest ZIP](https://github.com/greenagent1/tarkov-flip-chimer/releases/latest)** · Extract it, open `run.bat` and choose a mode. No key or INI edits needed for the free PvP and PvE feeds.
 
+![PvE watchlist with buy alerts for Water filter and Meds](docs/images/pve.png)
+
 ## Quick start
 
 1. Under **Assets**, pick `tarkov-flip-chimer-v….zip` and extract all files together.
@@ -23,14 +25,14 @@ Leave this Windows console running while you raid or step away. It checks Escape
 
 ## Choose a watchlist
 
-Copy a file below into the app folder under the suggested name. Back up any existing profile first. Restart to load changes.
+Copy a profile from `examples` next to `run.bat` **without renaming it**. Back up any same-name file first. Restart and select the matching mode.
 
-| Goal | Example | Save as |
+| Goal | Example | Filename |
 |---|---|---|
-| Restock armor, headsets and meds near recent lows. Track a scope in both directions for flips. | [Adaptive PvP](examples/pvp.ini) | `config.pvp.ini` |
-| Buy hideout and crafting supplies, then watch output prices and choose which loot to sell with limited slots. | [PvE](examples/pve.ini) | `config.pve.ini` |
-| Follow seasonal gear and supplies with independent targets. | [Season](examples/pvps.ini) | `config.pvps.ini` |
-| Preview two columns with intentionally easy visual alerts and muted audio. | [Display demo](examples/demo.ini) | `config.pvp.ini` in a fresh copy |
+| Restock armor, headsets and meds near recent lows. Track a scope in both directions for flips. | [Adaptive PvP](examples/config.pvp.ini) | `config.pvp.ini` |
+| Buy hideout and crafting supplies, then watch output prices and choose which loot to sell with limited slots. | [PvE](examples/config.pve.ini) | `config.pve.ini` |
+| Follow seasonal gear and supplies with independent targets. | [Season](examples/config.pvps.ini) | `config.pvps.ini` |
+| Preview two columns with intentionally easy visual alerts and muted audio. | [Display demo](examples/demo/config.pvp.ini) | `config.pvp.ini` in a fresh copy |
 
 The [starter list](config.example.ini) works across modes. Mix fixed prices, percentages and rolling percentiles. Set per-item sound, group rows into up to three panels and optionally keep local history. For example, this rule watches for a drop of more than 10% from the daily average.
 
