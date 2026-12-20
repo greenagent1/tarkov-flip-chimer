@@ -1,0 +1,6 @@
+# Diagnosis
+
+1. Check extracted files, writable directory, Windows PowerShell 5.1 or PowerShell 7, startup mode and the displayed config filename. Use Test-Config before migration. See docs/configuration.md and docs/architecture.md in the app folder.
+2. Check Get-Quotes for provider availability and timestamps. Compare exact variant, mode and cache freshness. A paid failure stops the combined cycle. Do not request or print a key. For debugging, read only relevant lines of the local debug file, redact paths, identifiers and secrets. Do not enable debug without an edit request.
+3. Compare the configured anchor, direction, strict inequality, display override and adaptive floor. For fixed/percent examples dot-source the monitor with -LibraryOnly, call Get-RefAvg then Get-AlertDecision. For rolling rules replay the exact label and settings with Measure-History through the requested timestamp. Show warmup counts, formula, rounded result and limits of reconstruction.
+4. Distinguish a silent active alert from a missing row. Check entry transitions, per-item sound, global volume and PCM WAV. Check gameMode fallback, shared labels, missing weekly data and insufficient recent price changes. For migrations keep legacy bare buy alerts, put layout options under General and split per-mode files only when requested.
