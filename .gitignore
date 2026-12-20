@@ -1,6 +1,4 @@
 # Personal config — contains your API key
-config*.ini
-!config.example.ini
 config*.ini.*
 
 # Logs, analysis scripts, backups — local-only
@@ -36,3 +34,6 @@ debug-console*.txt
 !/examples/pve.ini
 !/examples/pvps.ini
 !/examples/demo.ini
+/how-to-get-api-key.png
+/where-to-get-item-name.png
+*.ini.*
