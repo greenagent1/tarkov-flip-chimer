@@ -1170,10 +1170,9 @@ Start-PriceRequests
 
 # Засев скользящих порогов историей из лога — иначе после каждого рестарта
 # перцентили молчали бы, пока не наберётся histMinObs смен цены.
-$seededCycles = 0
 if ($logEnabled -and ($ini.Keys | Where-Object { $_ -match '^Item\.' } |
         ForEach-Object { $ini[$_]['alert'] } | Where-Object { $_ -match '^[BSbs]?[pP]\d' })) {
-    $seededCycles = Initialize-PriceHistory -Path $logPath -GameMode $gameMode
+    $null = Initialize-PriceHistory -Path $logPath -GameMode $gameMode
 }
 
 # column widths
