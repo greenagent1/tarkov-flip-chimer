@@ -19,12 +19,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Syntax, analyzer, offline tests and public configs
-        shell: ${{ matrix.shell }}
+        shell: pwsh
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck -Repository PSGallery
-          Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force -Repository PSGallery
-          ./build/Verify.ps1
+          $null = New-Item -ItemType Directory modules
+          Save-Module Pester -RequiredVersion 5.7.1 -Path modules -Force -Repository PSGallery
+          Save-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Path modules -Force -Repository PSGallery
+          & '${{ matrix.shell }}' -NoProfile -ExecutionPolicy Bypass -Command '$env:PSModulePath = (Resolve-Path ./modules).Path + [IO.Path]::PathSeparator + $env:PSModulePath; ./build/Verify.ps1'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   package:
     needs: verify
