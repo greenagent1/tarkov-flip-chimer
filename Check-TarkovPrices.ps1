@@ -5,6 +5,7 @@ param(
     [string]$Mode = 'pvp',
     [switch]$ChooseMode,
     [switch]$LibraryOnly,
+    [switch]$CreateShortcut,
     [switch]$Once
 )
 
@@ -22,6 +23,7 @@ public class MarketQuote {
     public long? avg7daysPrice { get; set; }
 }
 public class DevQuote {
+    public string lastScan { get; set; }
     public long? lastLowPrice { get; set; }
     public long? avg24hPrice { get; set; }
     public string updated { get; set; }
@@ -104,6 +106,22 @@ public static class WinAudio {
     }
 }
 public class WinConsole {
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr LoadImage(IntPtr module, string path, uint type, int cx, int cy, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr param, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    public static void SetIcon(string path) {
+        IntPtr window = GetConsoleWindow();
+        if (window == IntPtr.Zero || !IsWindowVisible(window)) return;
+        // Classic console only. Windows Terminal manages its own tab icons.
+        for (int size=0; size<=1; size++) {
+            int pixels = size == 0 ? 16 : 32;
+            IntPtr icon = LoadImage(IntPtr.Zero, path, 1, pixels, pixels, 0x10); // IMAGE_ICON, LR_LOADFROMFILE
+            if (icon != IntPtr.Zero) SendMessage(window, 0x80, new IntPtr(size), icon); // WM_SETICON
+        }
+    }
     [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int nStdHandle);
     [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
     [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
@@ -478,21 +496,11 @@ function Initialize-PriceHistory {
 }
 
 function Format-UpdatedAgo {
-    param($UpdatedField)
-    if (-not $UpdatedField) { return '' }
+    param($UpdatedField, [datetime]$NowUtc = [datetime]::UtcNow)
+    $dt = ConvertTo-UpdatedDateTime $UpdatedField
+    if ($null -eq $dt) { return '' }
     try {
-        if ($UpdatedField -is [datetime]) {
-            $elapsed = [datetime]::UtcNow - $UpdatedField.ToUniversalTime()
-        } else {
-            $dt = [datetime]::MinValue
-            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor `
-                      [System.Globalization.DateTimeStyles]::AdjustToUniversal
-            if (-not [datetime]::TryParse([string]$UpdatedField,
-                    [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) {
-                return ''
-            }
-            $elapsed = [datetime]::UtcNow - $dt
-        }
+        $elapsed = $NowUtc - $dt
         if ($elapsed.TotalSeconds -lt 0) { return '' }
         if     ($elapsed.TotalMinutes -lt 1)  { return 'just now' }
         elseif ($elapsed.TotalHours   -lt 1)  { return "$([int]$elapsed.TotalMinutes)m ago" }
@@ -591,6 +599,7 @@ function Get-TarkovItemsAllFree {
                 price         = [long]$low
                 avg24hPrice   = [long]$it['avg24hPrice']
                 avg7daysPrice = 0L
+                lastScan      = $it['lastScan']
                 updated       = $it['updated']
             })
         }
@@ -617,6 +626,28 @@ function ConvertTo-UpdatedDateTime {
     return $null
 }
 
+function ConvertTo-FreeQuote {
+    param($Quote, [string]$Name)
+    if ($Quote.lastLowPrice -le 0) { return $null }
+    return @{
+        name = $Name
+        price = $Quote.lastLowPrice
+        avg24hPrice = $Quote.avg24hPrice
+        lastScan = $Quote.lastScan
+        updated = $Quote.updated
+    }
+}
+
+function Get-QuoteTime {
+    param($Quote)
+    # The item update can be newer than the price scan for this market.
+    if ($Quote.lastScan) {
+        $scan = ConvertTo-UpdatedDateTime $Quote.lastScan
+        if ($null -ne $scan) { return $scan }
+    }
+    return ConvertTo-UpdatedDateTime $Quote.updated
+}
+
 function Merge-PriceSources {
     param($PaidItem, $FreeItem)
     foreach ($item in $PaidItem, $FreeItem) {
@@ -637,18 +668,18 @@ function Merge-PriceSources {
             source        = 'paid'
         }
     }
+    $freeUpd = Get-QuoteTime $FreeItem
     if ($null -eq $PaidItem) {
         return [PSCustomObject]@{
             name          = $FreeItem.name
             price         = [long]$FreeItem.price
             avg24hPrice   = [long]$FreeItem.avg24hPrice
             avg7daysPrice = 0L
-            updated       = $FreeItem.updated
+            updated       = $freeUpd
             source        = 'free'
         }
     }
     $paidUpd = ConvertTo-UpdatedDateTime $PaidItem.updated
-    $freeUpd = ConvertTo-UpdatedDateTime $FreeItem.updated
     $freeIsFresher = ($null -ne $freeUpd) -and (($null -eq $paidUpd) -or ($freeUpd -gt $paidUpd))
     if ($freeIsFresher) {
         return [PSCustomObject]@{
@@ -656,7 +687,7 @@ function Merge-PriceSources {
             price         = [long]$FreeItem.price
             avg24hPrice   = [long]$FreeItem.avg24hPrice
             avg7daysPrice = [long]$PaidItem.avg7daysPrice
-            updated       = $FreeItem.updated
+            updated       = $freeUpd
             source        = 'free'
         }
     }
@@ -938,17 +969,83 @@ function Write-SeparatorRow {
     Write-DebugRaw -Text $text -NoNewline:$NoNewline
 }
 
-function Resolve-ConfigName {
-    param($scriptDir, $gameMode)
-    $candidates = @('config.pvp.ini', 'config.ini')
-    if ($gameMode -ne 'pvp') { $candidates = @("config.$gameMode.ini") + $candidates }
-    $configName = $candidates | Where-Object {
-        Test-Path -LiteralPath (Join-Path $scriptDir $_) -PathType Leaf
-    } | Select-Object -First 1
-        if ($configName) { return $configName }
-    if (Test-Path -LiteralPath (Join-Path $scriptDir 'config.example.ini') -PathType Leaf) {
-        return 'config.example.ini'
+function Get-ProfileMode {
+    param([string]$Name)
+    $parts = @([IO.Path]::GetFileNameWithoutExtension($Name) -split '[. _-]+' )
+    if ($parts -match '^(bak|backup|old|disabled|tmp)$') { return }
+    $modes = @($parts -match '^(pvp|pve|pvps)$')
+    if ($modes.Count -eq 1) { return $modes[0].ToLowerInvariant() }
+}
+
+function Read-ProfileKey {
+    return [Console]::ReadKey($true).KeyChar
+}
+
+function Read-ProfileNumber {
+    param([int]$Count)
+    if ($Count -le 9) {
+        Write-Host "Press 1-$Count to select a profile, or Enter for the first."
+        while ($true) {
+            $key = Read-ProfileKey
+            if ($key -eq [char]13) { return 1 }
+            if ($key -match '^[1-9]$' -and [int][string]$key -le $Count) { return [int][string]$key }
+        }
     }
+    # Multi-digit selections need an explicit terminator.
+    do {
+        $answer = Read-Host "Profile number (1-$Count, Enter for first)"
+        if (!$answer) { return 1 }
+        $number = 0
+    } until ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $Count)
+    return $number
+}
+
+function Get-FreeFeedNames {
+    param([string]$GameMode)
+    switch ($GameMode) {
+        'pvp'  { 'regular' }
+        'pve'  { 'pve' }
+        'pvps' { 'pvp-season'; 'season'; 'pvps' }
+    }
+}
+
+function New-ChimerShortcut {
+    param([string]$Folder)
+    $path = Join-Path $Folder 'Tarkov Flip Chimer.lnk'
+    if (Test-Path -LiteralPath $path) { throw 'Shortcut already exists. Move it first to recreate it.' }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($path)
+    $link.TargetPath = Join-Path $Folder 'run.bat'
+    $link.WorkingDirectory = $Folder
+    $link.IconLocation = (Join-Path $Folder 'tarkov-prices.ico') + ',0'
+    $link.Save()
+}
+
+function Resolve-ConfigName {
+    param([string]$ScriptDir, [string]$GameMode, [switch]$ChooseProfile)
+    $files = @(Get-ChildItem -LiteralPath $ScriptDir -File -Filter '*.ini' |
+        Where-Object { $_.Extension -eq '.ini' } | Select-Object -ExpandProperty Name)
+    $primary = "config.$GameMode.ini"
+    $options = @(
+        if ($primary -in $files) { $primary }
+        $files | Where-Object { $_ -ne $primary -and (Get-ProfileMode $_) -eq $GameMode } | Sort-Object
+    )
+    if (!$options.Count) {
+        foreach ($fallback in 'config.pvp.ini','config.ini','config.example.ini') {
+            if ($fallback -in $files) { return $fallback }
+        }
+        return
+    }
+    if ($ChooseProfile -and $options.Count -gt 1) {
+        Write-Host "Profiles for $GameMode" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $options.Count; $i++) {
+            $suffix = if ($i -eq 0) { ' (default)' } else { '' }
+            Write-Host "  [$($i + 1)] $($options[$i])$suffix"
+        }
+        $number = Read-ProfileNumber $options.Count
+        return $options[$number - 1]
+    }
+    return $options[0]
 }
 
 function Update-AlertState {
@@ -1004,6 +1101,13 @@ if ($LibraryOnly) { return }
 # ─── startup ──────────────────────────────────────────────────────────────────
 
 $scriptDir  = $PSScriptRoot
+if ($CreateShortcut) {
+    New-ChimerShortcut $scriptDir
+    return
+}
+if (!$Once -and ![Console]::IsOutputRedirected) {
+    try { [WinConsole]::SetIcon((Join-Path $scriptDir 'tarkov-prices.ico')) } catch {}
+}
 $gameMode = if ($ChooseMode -or -not $PSBoundParameters.ContainsKey('Mode')) {
     Read-GameMode
 } elseif ($Mode -eq 'default') {
@@ -1012,7 +1116,8 @@ $gameMode = if ($ChooseMode -or -not $PSBoundParameters.ContainsKey('Mode')) {
     $Mode.ToLowerInvariant()
 }
 
-$configName = Resolve-ConfigName $scriptDir $gameMode
+$promptForProfile = ($ChooseMode -or !$PSBoundParameters.ContainsKey('Mode')) -and ![Console]::IsInputRedirected
+$configName = Resolve-ConfigName $scriptDir $gameMode -ChooseProfile:$promptForProfile
 if (-not $configName) {
     Write-Error "Missing configuration in $scriptDir"; exit 1
 }
@@ -1065,7 +1170,7 @@ $useFree = ($apiKey -eq 'YOUR_API_KEY_HERE' -or -not $apiKey)
 $configMode = if ($configName -in 'config.ini','config.example.ini') {
     if ($general['gameMode']) { $general['gameMode'] } else { 'pvp' }
 } else {
-    $configName.Split('.')[1]
+    Get-ProfileMode $configName
 }
 $script:paidOnly = -not $useFree -and $general['paidOnly'] -in @('yes','true','1','on')
 $freeSourceEnabled = -not $script:paidOnly
@@ -1079,13 +1184,13 @@ else {
         'pve' { $tarkovDevMode = 'pve' }
         'pvps' {
             if ($script:paidOnly) { break }
-            foreach ($candidate in @('season', 'pvps')) {
+            foreach ($candidate in (Get-FreeFeedNames $gameMode)) {
                 $probe = Invoke-CachedJsonGet -Uri "https://json.tarkov.dev/$candidate/items_en"
-                if ($probe.Status -eq 'ok') { $tarkovDevMode = $candidate; break }
+                if ($probe.Status -in 'ok','notmodified') { $tarkovDevMode = $candidate; break }
             }
             if (-not $tarkovDevMode) {
                 if ($useFree) {
-                    Write-Error "No free PvP Season data found. Set apiKey in $configName or specify tarkovDevMode in config.pvps.ini."
+                    Write-Error "PvP Season feed unavailable. Check your connection or retry later. An optional Tarkov Market key can be set in $configName."
                     exit 1
                 }
                 $freeSourceEnabled = $false
@@ -1384,22 +1489,14 @@ try {
                 elseif ($cfg['bsgId'] -and -not $script:nameIndex.ContainsKey($query) -and $freeById.ContainsKey($cfg['bsgId'])) {
                     # New items can appear on tarkov.dev before the market catalog lists them.
                     $quote = $freeById[$cfg['bsgId']]
-                    if ($quote.lastLowPrice -le 0) { continue }
-                    $apiItems = Merge-PriceSources -PaidItem $null -FreeItem @{
-                        name = $query
-                        price = $quote.lastLowPrice
-                        avg24hPrice = $quote.avg24hPrice
-                        updated = $quote.updated
-                    }
+                    $apiItems = Merge-PriceSources -PaidItem $null -FreeItem (ConvertTo-FreeQuote $quote $query)
                 }
                 else {
                     $paidMatches = Find-TarkovItemLocal -AllItems $allItems -Query $query
                     if ($paidMatches) {
                         $apiItems = @($paidMatches | ForEach-Object {
                             $quote = if ($_.bsgId -and $freeById.ContainsKey($_.bsgId)) { $freeById[$_.bsgId] } else { $null }
-                            $free = if ($quote.lastLowPrice -gt 0) {
-                                @{ price = $quote.lastLowPrice; avg24hPrice = $quote.avg24hPrice; updated = $quote.updated }
-                            } else { $null }
+                            $free = ConvertTo-FreeQuote $quote $_.name
                             Merge-PriceSources -PaidItem $_ -FreeItem $free
                         })
                     }
@@ -1417,7 +1514,7 @@ try {
 
                 $currentPrice = [long]$apiItem.price
                 if ($currentPrice -le 0) { continue }
-                $updatedAgo   = Format-UpdatedAgo $apiItem.updated
+                $updatedAgo   = Format-UpdatedAgo (Get-QuoteTime $apiItem)
 
                 $prevPrice = $lastPrices[$section]
                 $changed   = ($null -ne $prevPrice) -and ($prevPrice -ne $currentPrice)

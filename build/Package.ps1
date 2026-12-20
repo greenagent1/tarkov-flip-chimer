@@ -7,8 +7,8 @@ $skill = 'skills/tarkov-flip-chimer'
 $files = @(
     'Check-TarkovPrices.ps1','run.bat','chime.wav','tarkov-prices.ico','config.example.ini',
     'README.md','README.ru.md','CHANGELOG.md','LICENSE',
-    'docs/configuration.md','docs/configuration.ru.md','docs/architecture.md','docs/images/icon.png','docs/images/pve.png',
-    'examples/config.pvp.ini','examples/config.pve.ini','examples/config.pvps.ini','examples/demo/config.pvp.ini',
+    'docs/configuration.md','docs/configuration.ru.md','docs/architecture.md','docs/images/icon.png','docs/images/pve.png','docs/images/pvp.png',
+    'examples/config.pvp.adaptive.ini','examples/config.pve.crafting.ini','examples/config.pvps.early-raids.ini','examples/config.pvp.two-columns.ini',
     "$skill/SKILL.md","$skill/references/configuration.md","$skill/references/market-analysis.md",
     "$skill/references/trading-strategies.md","$skill/references/troubleshooting.md",
     "$skill/scripts/Get-Quotes.ps1","$skill/scripts/Measure-Deal.ps1","$skill/scripts/Measure-History.ps1",

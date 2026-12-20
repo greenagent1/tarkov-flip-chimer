@@ -12,7 +12,7 @@ if ($general.apiKey -and $general.apiKey -ne 'YOUR_API_KEY_HERE') {
     $paid = Get-TarkovItemsAll $general.apiKey $Game
     $paidStatus = if ($paid) { 'ok' } else { 'unavailable' }
 }
-$feeds = switch ($Game) { pve { 'pve' } pvps { 'season'; 'pvps' } default { 'regular' } }
+$feeds = Get-FreeFeedNames $Game
 if ($general.tarkovDevMode -match '^[a-z0-9_-]+$') { $feeds = $general.tarkovDevMode }
 $free = $null
 $ru = $null
