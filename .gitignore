@@ -1,8 +1,16 @@
 # Personal config — contains your API key
-config.ini
+config*.ini
+!config.example.ini
+config*.ini.*
 
 # Logs, analysis scripts, backups — local-only
 analytics/
+dist/
+/tarkov-flip-chimer-v*.zip
+
+# Retired local item lookup tools
+/find.bat
+/Find-TarkovItem.ps1
 
 # Windows artifacts
 Thumbs.db

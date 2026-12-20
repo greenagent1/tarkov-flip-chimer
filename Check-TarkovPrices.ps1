@@ -1,13 +1,104 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 [CmdletBinding()]
-param()
+param(
+    [ValidateSet('pvp','pve','pvps','default')]
+    [string]$Mode = 'pvp',
+    [switch]$ChooseMode
+)
 
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public class WinAudio {
-    [DllImport("winmm.dll")] public static extern int waveOutGetVolume(IntPtr h, out uint vol);
-    [DllImport("winmm.dll")] public static extern int waveOutSetVolume(IntPtr h, uint vol);
+public class MarketQuote {
+    public string name { get; set; }
+    public string shortName { get; set; }
+    public string bsgId { get; set; }
+    public string updated { get; set; }
+    public long? price { get; set; }
+    public long? avg24hPrice { get; set; }
+    public long? avg7daysPrice { get; set; }
+}
+public class DevQuote {
+    public long? lastLowPrice { get; set; }
+    public long? avg24hPrice { get; set; }
+    public string updated { get; set; }
+}
+public class DevCatalog {
+    public System.Collections.Generic.Dictionary<string,DevQuote> items { get; set; }
+}
+public class DevFeed {
+    public DevCatalog data { get; set; }
+}
+public class PriceFrame {
+    public string time { get; set; }
+    public string gameMode { get; set; }
+    public PriceSample[] items { get; set; }
+}
+public class PriceSample {
+    public string label { get; set; }
+    public string source { get; set; }
+    public long? currentPrice { get; set; }
+    public long? avg24h { get; set; }
+    public long? avg7d { get; set; }
+}
+public static class PriceWindow {
+    static double Quantile(long[] prices, int end, int size, double p) {
+        int n = Math.Min(size, end);
+        var sorted = new long[n];
+        Array.Copy(prices, end-n, sorted, 0, n);
+        Array.Sort(sorted);
+        double k = (n-1)*p;
+        int i = (int)k;
+        return sorted[i] + (sorted[Math.Min(n-1,i+1)]-sorted[i])*(k-i);
+    }
+    // Evaluate each previous quote against only the prices known before it.
+    public static long Target(long[] prices, int size, double percentile, bool buy) {
+        double p = percentile / 100;
+        double tail = buy ? p : 1-p;
+        int start = Math.Max(size, prices.Length-32);
+        int count = prices.Length-start;
+        if (count >= 20 && tail < .49) {
+            int hits = 0;
+            for (int i=start; i<prices.Length; i++) {
+                long threshold = (long)Math.Round(Quantile(prices,i,size,p));
+                if (buy ? prices[i]<threshold : prices[i]>threshold) hits++;
+            }
+            double delta = .5*(tail - (double)hits/count);
+            delta = Math.Max(-tail/2, Math.Min(Math.Min(.49-tail,tail),delta));
+            p += buy ? delta : -delta;
+        }
+        return (long)Math.Round(Quantile(prices,prices.Length,size,p));
+    }
+}
+public static class WinAudio {
+    // Scale the WAV samples locally. Never change the Windows mixer volume.
+    public static byte[] ReadWave(string path, int volume) {
+        byte[] bytes = System.IO.File.ReadAllBytes(path);
+        int bits = 0;
+        for (int i=12; i<=bytes.Length-8;) {
+            string id = System.Text.Encoding.ASCII.GetString(bytes,i,4);
+            int length = BitConverter.ToInt32(bytes,i+4);
+            i += 8;
+            if (length<0 || length>bytes.Length-i) break;
+            if (id=="fmt " && length>=16 && BitConverter.ToInt16(bytes,i)==1)
+                bits = BitConverter.ToInt16(bytes,i+14);
+            if (id=="data" && (bits==16 || bits==8)) {
+                int end = i+length;
+                if (bits==8) {
+                    for (;i<end;i++) bytes[i]=(byte)(128+(bytes[i]-128)*volume/100);
+                } else {
+                    for (;i+1<end;i+=2) {
+                        int sample = BitConverter.ToInt16(bytes,i)*volume/100;
+                        bytes[i]=(byte)sample;
+                        bytes[i+1]=(byte)(sample>>8);
+                    }
+                }
+                return bytes;
+            }
+            i += length+(length&1);
+        }
+        throw new System.IO.InvalidDataException("Expected an 8- or 16-bit PCM WAV file.");
+    }
 }
 public class WinConsole {
     [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int nStdHandle);
@@ -33,17 +124,32 @@ function Disable-ConsoleQuickEdit {
 
 function Play-SoundWithVolume {
     param([string]$FilePath, [int]$Volume)
-    $origVol = [uint32]0
-    [WinAudio]::waveOutGetVolume([IntPtr]::Zero, [ref]$origVol) | Out-Null
-    $level  = [uint32]([Math]::Round($Volume / 100.0 * 0xFFFF))
-    $packed = $level -bor ($level -shl 16)
-    [WinAudio]::waveOutSetVolume([IntPtr]::Zero, $packed) | Out-Null
-    try {
-        ([System.Media.SoundPlayer]::new($FilePath)).PlaySync()
+    if ($Volume -le 0) { return }
+    if (-not $script:player) {
+        $stream = [IO.MemoryStream]::new([WinAudio]::ReadWave($FilePath, $Volume))
+        $script:player = [System.Media.SoundPlayer]::new($stream)
+        $script:player.Load()
     }
-    finally {
-        [WinAudio]::waveOutSetVolume([IntPtr]::Zero, $origVol) | Out-Null
+    $script:player.Play()
+}
+
+function Read-GameMode {
+    if ([Console]::IsInputRedirected) { return 'pvp' }
+
+    Write-Host '1 = PvP    2 = PvE    3 = PvP Season    (Enter or 2s = PvP)'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt 2000) {
+        if ([Console]::KeyAvailable) {
+            switch ([Console]::ReadKey($true).KeyChar) {
+                '1'  { return 'pvp' }
+                '2'  { return 'pve' }
+                '3'  { return 'pvps' }
+                "`r" { return 'pvp' }
+            }
+        }
+        Start-Sleep -Milliseconds 25
     }
+    return 'pvp'
 }
 
 function Read-IniFile {
@@ -61,7 +167,12 @@ function Read-IniFile {
         }
         if ($line -match '^([^=]+)=(.*)$') {
             $key   = $Matches[1].Trim()
-            $value = ($Matches[2].Trim()) -replace '\s*[;#].*$', ''
+            $value = $Matches[2].Trim()
+            if ($key -eq 'color' -and $value -match '^(#[0-9a-f]{6})(?:\s*[;#].*)?$') {
+                $value = $Matches[1]
+            } else {
+                $value = $value -replace '\s*[;#].*$', ''
+            }
             $result[$section][$key] = $value
         }
     }
@@ -104,6 +215,19 @@ function ConvertFrom-JsonCompat {
 }
 
 $script:httpCache = @{}
+$script:pendingGets = @{}
+
+function Start-CachedJsonGet {
+    param([string]$Uri)
+    $client = Get-SharedHttpClient
+    $cached = $script:httpCache[$Uri]
+    $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $Uri)
+    if ($cached.ETag) {
+        $null = $req.Headers.TryAddWithoutValidation('If-None-Match', $cached.ETag)
+    }
+    try { $script:pendingGets[$Uri] = @{ Request = $req; Task = $client.SendAsync($req) } }
+    catch { $req.Dispose(); throw }
+}
 
 function Invoke-CachedJsonGet {
     # Conditional GET with ETag caching. Returns @{ Status; Data }, Status one of:
@@ -111,15 +235,14 @@ function Invoke-CachedJsonGet {
     #   notmodified  - 304, Data is the previously cached parse
     #   notfound     - 404 (drives game-mode fallback)
     #   error        - network/parse failure or unusable state; caller retries next cycle
-    param([string]$Uri)
-    $client  = Get-SharedHttpClient
-    $cached  = $script:httpCache[$Uri]
-    $req     = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Uri)
-    if ($cached -and $cached.ETag) {
-        $req.Headers.TryAddWithoutValidation('If-None-Match', $cached.ETag) | Out-Null
-    }
+    param([string]$Uri, [switch]$QuotesOnly)
+    $cached = $script:httpCache[$Uri]
+    $pending = $resp = $null
     try {
-        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        if (-not $script:pendingGets.ContainsKey($Uri)) { Start-CachedJsonGet $Uri }
+        $pending = $script:pendingGets[$Uri]
+        $script:pendingGets.Remove($Uri)
+        $resp = $pending.Task.GetAwaiter().GetResult()
         if ([int]$resp.StatusCode -eq 304) {
             if ($cached) { return @{ Status = 'notmodified'; Data = $cached.Data } }
             return @{ Status = 'error'; Data = $null }
@@ -127,7 +250,9 @@ function Invoke-CachedJsonGet {
         if ([int]$resp.StatusCode -eq 404) { return @{ Status = 'notfound'; Data = $null } }
         if (-not $resp.IsSuccessStatusCode) { return @{ Status = 'error'; Data = $null } }
         $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        $data = ConvertFrom-JsonCompat -Json $text
+        if ($QuotesOnly -and $PSVersionTable.PSVersion.Major -ge 7) {
+            $data = [System.Text.Json.JsonSerializer]::Deserialize($text, [DevFeed], [System.Text.Json.JsonSerializerOptions]$null)
+        } else { $data = ConvertFrom-JsonCompat -Json $text }
         $etag = if ($resp.Headers.ETag) { $resp.Headers.ETag.ToString() } else { $null }
         $script:httpCache[$Uri] = @{ ETag = $etag; Data = $data }
         return @{ Status = 'ok'; Data = $data }
@@ -136,7 +261,10 @@ function Invoke-CachedJsonGet {
         Write-Warning "  HTTP error for ${Uri}: $_"
         return @{ Status = 'error'; Data = $null }
     }
-    finally { $req.Dispose() }
+    finally {
+        if ($resp) { $resp.Dispose() }
+        if ($pending) { $pending.Request.Dispose() }
+    }
 }
 
 function Initialize-PriceLog {
@@ -251,12 +379,14 @@ function Add-PriceObservation {
         $h = New-Object 'System.Collections.Generic.List[object]'
         $script:priceHistory[$Label] = $h
     }
+    $cutoff = $Time.AddDays(-$script:histMaxDays)
+    while ($h.Count -gt 0 -and $h[0].t -lt $cutoff) { $h.RemoveAt(0) }
     # только смены цены: залипший на час оффер иначе перевесит весь перцентиль
     if ($h.Count -gt 0 -and $h[$h.Count - 1].price -eq $Price) { return }
     $h.Add([PSCustomObject]@{ price = $Price; avg24h = $Avg24h; avg7d = $Avg7d; t = $Time })
-    $cutoff = $Time.AddDays(-$script:histMaxDays)
-    while ($h.Count -gt 0 -and $h[0].t -lt $cutoff) { $h.RemoveAt(0) }
-    while ($h.Count -gt $script:histPoints)         { $h.RemoveAt(0) }
+    $limit = $script:histPoints
+    if ($script:adaptivePrices) { $limit += 32 }
+    while ($h.Count -gt $limit) { $h.RemoveAt(0) }
 }
 
 function Get-PercentileMinObs {
@@ -273,15 +403,15 @@ function Get-ResidualPercentile {
     # p-й перцентиль отклонения цены от якоря по истории самого предмета.
     # Отклонение, а не цена: сырая цена в тренде даёт «дешевле всего за неделю»
     # каждый день подряд, отклонение от avg24h тренд снимает.
-    param([string]$Label, [double]$Percentile, [string]$AvgSource)
+    param([string]$Label, [double]$Percentile, [string]$AvgSource, [ref]$ValidCount)
     $need = Get-PercentileMinObs -Percentile $Percentile
     $h = $script:priceHistory[$Label]
-    if (-not $h -or $h.Count -lt $need) { return $null }
     $vals = New-Object 'System.Collections.Generic.List[double]'
     foreach ($o in $h) {
         $ref = Get-RefAvg -AvgSource $AvgSource -Avg24h $o.avg24h -Avg7d $o.avg7d
         if ($ref -and $ref -gt 0) { $vals.Add((($o.price - $ref) / $ref) * 100.0) }
     }
+    $ValidCount.Value = $vals.Count
     if ($vals.Count -lt $need) { return $null }
     $sorted = @($vals | Sort-Object)
     $k = ($sorted.Count - 1) * $Percentile / 100.0
@@ -294,23 +424,45 @@ function Initialize-PriceHistory {
     # Засев истории из лога, чтобы перцентили работали сразу после старта,
     # а не через час набора. Читаем только хвост: старше histMaxDays всё
     # равно отбрасывается, а лог легко вырастает до десятков мегабайт.
-    param([string]$Path, [int]$TailLines = 1200)
+    param([string]$Path, [string]$GameMode, [int]$TailLines = 1200)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return 0 }
-    try   { $lines = @(Get-Content -LiteralPath $Path -Tail $TailLines -ErrorAction Stop) }
-    catch { return 0 }
+    $cutoff = [datetime]::Now.AddDays(-$script:histMaxDays)
+    # Read a bounded suffix in one operation, skipping a partial first line.
+    try { $file = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite') }
+    catch { Write-Warning "History unavailable: $_"; return 0 }
+    try {
+        $file.Position = [Math]::Max(0L, $file.Length - 32MB)
+        $reader = [IO.StreamReader]::new($file)
+        if ($file.Position) { $null = $reader.ReadLine() }
+        $lines = $reader.ReadToEnd().Split([char]10)
+    } catch {
+        Write-Warning "History unavailable: $_"
+        return 0
+    } finally { $file.Dispose() }
+    $modern = $PSVersionTable.PSVersion.Major -ge 7
+    if (-not $modern) {
+        Add-Type -AssemblyName System.Web.Extensions
+        $serializer = [System.Web.Script.Serialization.JavaScriptSerializer]::new()
+    }
     $n = 0
-    foreach ($line in $lines) {
-        if (-not $line -or -not $line.Trim()) { continue }
+    $previous = @{}
+    $end = $lines.Length
+    if ($end -and -not $lines[$end-1]) { $end-- }
+    for ($i = [Math]::Max(0, $end-$TailLines); $i -lt $end; $i++) {
+        $line = $lines[$i]
+        if (-not $line) { continue }
         try {
-            $e = $line | ConvertFrom-Json -ErrorAction Stop
-            $t = [datetimeoffset]::Parse([string]$e.time,
-                    [System.Globalization.CultureInfo]::InvariantCulture).LocalDateTime
-        }
-        catch { continue }
+            if ($modern) { $e = [System.Text.Json.JsonSerializer]::Deserialize($line, [PriceFrame], [System.Text.Json.JsonSerializerOptions]$null) }
+            else { $e = $serializer.Deserialize($line, [PriceFrame]) }
+            if ($e.gameMode -and $e.gameMode -ne $GameMode) { continue }
+            $t = [datetimeoffset]::Parse($e.time, [cultureinfo]::InvariantCulture).LocalDateTime
+            if ($t -lt $cutoff) { continue }
+        } catch { continue }
         foreach ($it in $e.items) {
-            if ($null -eq $it.currentPrice) { continue }
-            Add-PriceObservation -Label ([string]$it.label) -Price ([long]$it.currentPrice) `
-                -Avg24h ([long]$it.avg24h) -Avg7d ([long]$it.avg7d) -Time $t
+            if ($script:paidOnly -and $it.source -eq 'free') { continue }
+            if (-not $it.label -or $it.currentPrice -le 0 -or $previous[$it.label] -eq $it.currentPrice) { continue }
+            $previous[$it.label] = $it.currentPrice
+            Add-PriceObservation $it.label $it.currentPrice $it.avg24h $it.avg7d $t
         }
         $n++
     }
@@ -347,7 +499,7 @@ function Format-UpdatedAgo {
 
 $script:lastBulkError = $null
 
-function Get-TarkovItemsAll {
+function Start-MarketRequest {
     param([string]$ApiKey, [string]$GameMode, [int]$TimeoutSec = 30)
     $prefix = switch ($GameMode) {
         'pve'  { 'pve/' }
@@ -355,14 +507,31 @@ function Get-TarkovItemsAll {
         default { '' }
     }
     $uri = "https://api.tarkov-market.app/api/v1/${prefix}items/all"
+    if (-not $script:marketClient) {
+        # Dedicated client so the key is never sent to the free feed.
+        if ($PSVersionTable.PSVersion.Major -lt 6) { Add-Type -AssemblyName System.Net.Http }
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
+        $script:marketClient = [Net.Http.HttpClient]::new($handler)
+        $script:marketClient.Timeout = [timespan]::FromSeconds($TimeoutSec)
+        $script:marketClient.DefaultRequestHeaders.Add('x-api-key', $ApiKey)
+    }
+    return $script:marketClient.GetStringAsync($uri)
+}
+
+function Get-TarkovItemsAll {
+    param([string]$ApiKey, [string]$GameMode, [int]$TimeoutSec = 30)
     $script:lastBulkError = $null
     try {
-        # -TimeoutSec is load-bearing: Invoke-RestMethod's default is an
-        # *indefinite* timeout, so one silently dead keep-alive socket (VPN
-        # rehandshake, resumed laptop) blocks the loop forever -- the last
-        # frame just sits on screen and the tool looks alive but frozen.
-        return Invoke-RestMethod -Uri $uri -Headers @{ 'x-api-key' = $ApiKey } `
-                                 -Method Get -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $request = $script:marketRequest
+        $script:marketRequest = $null
+        if (-not $request) { $request = Start-MarketRequest $ApiKey $GameMode $TimeoutSec }
+        $json = $request.GetAwaiter().GetResult()
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            return ,([System.Text.Json.JsonSerializer]::Deserialize($json, [MarketQuote[]], [System.Text.Json.JsonSerializerOptions]$null))
+        }
+        return ConvertFrom-JsonCompat $json
     }
     catch {
         $script:lastBulkError = $_.Exception.Message
@@ -487,6 +656,7 @@ function Merge-PriceSources {
 
 function Find-TarkovItemLocal {
     param($AllItems, [string]$Query)
+    if ($script:nameIndex -and $script:nameIndex.ContainsKey($Query)) { return $script:nameIndex[$Query] }
     $q     = $Query.ToLower()
     $found = @($AllItems | Where-Object {
         ($_.name      -and $_.name.ToLower().Contains($q)) -or
@@ -607,7 +777,8 @@ function Write-ItemRow {
     wh " $rub   " DarkGray -NoNewline
     if ($null -ne $r.targetPrice) {
         wh ("{0,$wTarget}" -f (Format-Price $r.targetPrice)) $r.targetColor -NoNewline
-        wh " $rub   " DarkGray -NoNewline
+        $suffix = if ($r.targetCalculated) { "*$rub   " } else { " $rub   " }
+        wh $suffix DarkGray -NoNewline
     } else {
         wh ("{0,$wTarget}" -f [string]$r.targetNote) DarkGray -NoNewline
         wh "     " -NoNewline          # ровно как " $rub   " в ветке выше, иначе колонка съедет
@@ -622,6 +793,64 @@ function Write-ItemRow {
     }
     wh ("{0,-$wUpd}" -f $r.updatedAgo) $r.updatedColor -NoNewline
     if ($r.triggered) { wh "  !!" $r.bsColor -NoNewline }
+}
+
+function Write-PricePanels {
+    for ($i = -1; $i -lt $rowsPerSide; $i++) {
+        for ($j = 0; $j -lt $panels.Count; $j++) {
+            if ($j) { wh $gutterText DarkGray -NoNewline }
+            if ($i -lt 0) {
+                Write-ColumnHeader -NoNewline
+                wh '    ' -NoNewline  # reserved for the alert mark
+                continue
+            }
+            $section = $panels[$j][$i]
+            if ($section -match '^Separator\.') {
+                Write-SeparatorRow $section $colWidth -NoNewline
+            } elseif ($section -and $rowsBySection.ContainsKey($section)) {
+                $row = $rowsBySection[$section]
+                Write-ItemRow $row
+                if (-not $row.triggered) { wh '    ' -NoNewline }
+            } else { wh (' ' * $colWidth) -NoNewline }
+        }
+        wh ''
+    }
+}
+
+function Write-PanelAlerts {
+    $layouts = foreach ($panel in $panels) {
+        $entries = @($alerts | Where-Object { $panel.Contains($_.Section) })
+        Get-AlertColumnLayout -Alerts $entries -WrapAfter $alertWrapAfter -MaxWidth $colWidth
+    }
+    $height = 1
+    foreach ($layout in $layouts) {
+        foreach ($chunk in $layout.Columns) { $height = [Math]::Max($height, $chunk.Count) }
+    }
+    for ($i = 0; $i -lt $height; $i++) {
+        for ($j = 0; $j -lt $layouts.Count; $j++) {
+            if ($j) { wh $gutterText DarkGray -NoNewline }
+            $layout = $layouts[$j]
+            $space = $colWidth
+            if (-not $i -and -not $layout.Columns.Count) {
+                wh '  no good deals :(' DarkGray -NoNewline
+                $space -= 18
+            }
+            foreach ($chunk in $layout.Columns) {
+                $text = ''
+                $color = 'DarkGray'
+                if ($i -lt $chunk.Count) {
+                    $a = $chunk[$i]
+                    $text = Get-AlertText $a
+                    if ($text.Length -gt $layout.ColWidth) { $text = "!! $($a.Label)" }
+                    $color = if ($a.Direction -eq 'B') { 'Green' } else { 'Red' }
+                }
+                wh $text.PadRight($layout.ColWidth) $color -NoNewline
+                $space -= $layout.ColWidth
+            }
+            wh (' ' * $space) -NoNewline
+        }
+        wh ''
+    }
 }
 
 function Get-AlertText {
@@ -650,7 +879,7 @@ function Get-AlertColumnLayout {
         return @{ Columns = @(,$Alerts); ColWidth = $MaxWidth }
     }
     $textWidth = ($Alerts | ForEach-Object { (Get-AlertText $_).Length } | Measure-Object -Maximum).Maximum
-    $colWidth  = $textWidth + 2
+    $colWidth  = [Math]::Min([int]$textWidth + 2, $MaxWidth)
     $maxCols   = [Math]::Max(1, [Math]::Floor($MaxWidth / $colWidth))
 
     $chunks = New-Object 'System.Collections.Generic.List[object]'
@@ -683,7 +912,8 @@ function Write-SeparatorRow {
         $rr = [Convert]::ToInt32($Matches[1].Substring(0,2), 16)
         $gg = [Convert]::ToInt32($Matches[1].Substring(2,2), 16)
         $bb = [Convert]::ToInt32($Matches[1].Substring(4,2), 16)
-        $line = "`e[38;2;${rr};${gg};${bb}m${text}`e[0m"
+        $esc = [char]27
+        $line = "${esc}[38;2;${rr};${gg};${bb}m${text}${esc}[0m"
         if ($NoNewline) { Write-Host $line -NoNewline } else { Write-Host $line }
     } else {
         if ($NoNewline) { Write-Host $text -ForegroundColor $sepColor -NoNewline }
@@ -695,33 +925,51 @@ function Write-SeparatorRow {
 # ─── startup ──────────────────────────────────────────────────────────────────
 
 $scriptDir  = $PSScriptRoot
-$configPath = Join-Path $scriptDir 'config.ini'
-
-if (-not (Test-Path $configPath)) {
-    Write-Error "config.ini not found ($configPath)"; exit 1
+$gameMode = if ($ChooseMode -or -not $PSBoundParameters.ContainsKey('Mode')) {
+    Read-GameMode
+} elseif ($Mode -eq 'default') {
+    'pvp'
+} else {
+    $Mode.ToLowerInvariant()
 }
+
+$candidates = @('config.pvp.ini', 'config.ini')
+if ($gameMode -ne 'pvp') { $candidates = @("config.$gameMode.ini") + $candidates }
+$configName = $candidates | Where-Object {
+    Test-Path -LiteralPath (Join-Path $scriptDir $_) -PathType Leaf
+} | Select-Object -First 1
+if (-not $configName) {
+    Write-Error "Missing configuration in $scriptDir. Tried: $($candidates -join ', ')"; exit 1
+}
+$configPath = Join-Path $scriptDir $configName
+Write-Host "Mode: $gameMode    Config: $configName"
 
 $ini = Read-IniFile -Path $configPath
 $rub  = [char]0x20BD
 $dash = ([string][char]0x2500)
 
 $general = $ini['General']
+if (-not $general) { Write-Error "Missing [General] section in $configName"; exit 1 }
 $apiKey  = $general['apiKey']
 if ($general['checkIntervalSecs']) { $checkIntervalSec = [int]$general['checkIntervalSecs'] } else { $checkIntervalSec = 300 }
 # Cap one fetch well below the cycle so a stalled request can't eat the interval;
 # a failed cycle renders the error and retries on the next tick.
 $fetchTimeoutSec = [Math]::Max(10, [Math]::Min(45, $checkIntervalSec - 5))
-$soundFileRel = if ($general['soundFile']) { $general['soundFile'] } else { 'alert.wav' }
+$soundFileRel = if ($general['soundFile']) { $general['soundFile'] } else { 'chime.wav' }
 $soundFile    = Join-Path $scriptDir $soundFileRel
 $volumeRaw    = $general['volume']
 if ($volumeRaw -ne $null -and $volumeRaw -ne '') { $v = [int]$volumeRaw } else { $v = 80 }
 $volume = [Math]::Max(0, [Math]::Min(100, $v))
 
+$script:player = $null
+$script:adaptivePrices = $general['adaptivePrices'] -in @('yes','true','1','on')
+$windowHeight = 0
+[void][int]::TryParse($general['windowHeight'], [ref]$windowHeight)
 $windowHeightOffset = 0
 if ($general['windowHeightOffset'] -match '^-?\d+$') { $windowHeightOffset = [int]$general['windowHeightOffset'] }
 
 # окно скользящих (перцентильных) порогов
-if ($general['historyPoints']  -match '^\d+$') { $script:histPoints  = [int]$general['historyPoints'] }
+if ($general['historyPoints'] -match '^[1-9]\d*$') { $script:histPoints = [int]$general['historyPoints'] }
 if ($general['historyMaxDays'] -match '^\d+$') { $script:histMaxDays = [int]$general['historyMaxDays'] }
 if ($general['historyMinObs']  -match '^\d+$') { $script:histMinObs  = [int]$general['historyMinObs'] }
 
@@ -738,20 +986,16 @@ if ($script:debugEnabled) {
 
 $useFree = ($apiKey -eq 'YOUR_API_KEY_HERE' -or -not $apiKey)
 
-# ── game mode: pvp (default) | pve | pvps (PvP Season) ────────────────────
-$gameModeRaw = if ($general['gameMode']) { $general['gameMode'].ToString().ToLower() } else { 'pvp' }
-if ($gameModeRaw -notin @('pvp', 'pve', 'pvps')) {
-    Write-Error "Invalid gameMode '$gameModeRaw' in config.ini -- must be pvp, pve, or pvps"; exit 1
+# A fallback config may override the free feed for a different market.
+$configMode = if ($configName -eq 'config.ini') {
+    if ($general['gameMode']) { $general['gameMode'] } else { 'pvp' }
+} else {
+    $configName.Split('.')[1]
 }
-$gameMode = $gameModeRaw
-
-# tarkovDevMode: which json.tarkov.dev/<mode>/ segment feeds the free source.
-# An explicit config override always wins. Otherwise pvp/pve map directly;
-# pvps is probed at startup since tarkov.dev doesn't have season data yet --
-# this makes the tool pick it up automatically the moment tarkov.dev adds it.
-$freeSourceEnabled = $true
+$script:paidOnly = -not $useFree -and $general['paidOnly'] -in @('yes','true','1','on')
+$freeSourceEnabled = -not $script:paidOnly
 $tarkovDevMode      = $null
-if ($general['tarkovDevMode']) {
+if ($configMode -eq $gameMode -and $general['tarkovDevMode']) {
     $tarkovDevMode = $general['tarkovDevMode'].ToString()
 }
 else {
@@ -759,17 +1003,18 @@ else {
         'pvp' { $tarkovDevMode = 'regular' }
         'pve' { $tarkovDevMode = 'pve' }
         'pvps' {
+            if ($script:paidOnly) { break }
             foreach ($candidate in @('season', 'pvps')) {
                 $probe = Invoke-CachedJsonGet -Uri "https://json.tarkov.dev/$candidate/items_en"
                 if ($probe.Status -eq 'ok') { $tarkovDevMode = $candidate; break }
             }
             if (-not $tarkovDevMode) {
                 if ($useFree) {
-                    Write-Error "gameMode=pvps needs a tarkov-market API key for now -- tarkov.dev has no PvP Season data yet. Set apiKey in config.ini, or set tarkovDevMode manually once tarkov.dev adds season support."
+                    Write-Error "No free PvP Season data found. Set apiKey in $configName or specify tarkovDevMode in config.pvps.ini."
                     exit 1
                 }
                 $freeSourceEnabled = $false
-                Write-Warning "  tarkov.dev has no PvP Season data yet -- running paid-only via tarkov-market.app. Set tarkovDevMode in config.ini once it appears."
+                Write-Warning "  No free PvP Season data found -- running paid-only via tarkov-market.app."
             }
         }
     }
@@ -778,20 +1023,26 @@ else {
 $itemSections      = $ini.Keys | Where-Object { $_ -match '^Item\.' }
 $displaySections   = $ini.Keys | Where-Object { $_ -match '^(Item|Separator)\.' }
 $separatorSections = @($ini.Keys | Where-Object { $_ -match '^Separator\.' })
-if (-not $itemSections) { Write-Error "No [Item.*] sections in config.ini"; exit 1 }
+if (-not $itemSections) { Write-Error "No [Item.*] sections in $configName"; exit 1 }
 
 # two-column mode: presence of [Column.Break] both enables it and marks split point
 $leftSections  = New-Object System.Collections.Generic.List[string]
 $rightSections = New-Object System.Collections.Generic.List[string]
+$lootSections = [Collections.Generic.List[string]]::new()
+$inLoot = $false
 $seenBreak     = $false
 foreach ($k in $ini.Keys) {
+    if ($seenBreak -and $k -eq 'Column.Loot') { $inLoot = $true; continue }
     if ($k -eq 'Column.Break') { $seenBreak = $true; continue }
     if ($k -match '^(Item|Separator)\.') {
-        if ($seenBreak) { $rightSections.Add($k) | Out-Null }
+        if ($inLoot) { $lootSections.Add($k) }
+        elseif ($seenBreak) { $rightSections.Add($k) | Out-Null }
         else            { $leftSections.Add($k)  | Out-Null }
     }
 }
 $twoColumn      = $seenBreak
+$threeColumn    = $lootSections.Count -gt 0
+$panels = @($leftSections, $rightSections, $lootSections)
 # Alert layout applies symmetrically to both the buy and sell side -- it
 # lives in [General], not [Column.Break], so it doesn't read as "settings
 # for the right column". Only meaningful (and only takes effect) once
@@ -816,6 +1067,8 @@ if ($ini.Contains('Logging')) {
     $logEnabled = ($en -and ($en.ToString().ToLower() -in @('yes','true','1','on')))
     if ($logEnabled) {
         $rel     = if ($logging['path']) { $logging['path'] } else { 'analytics/prices.log.jsonl' }
+        # Keep mode-specific logs separate even when reusing another mode's config.
+        $rel = $rel -replace '\.(pvp|pve|pvps)\.log\.jsonl$', ".$gameMode.log.jsonl"
         $logPath = Join-Path $scriptDir $rel
         $logDir  = Split-Path -Parent $logPath
         if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
@@ -827,12 +1080,25 @@ if ($ini.Contains('Logging')) {
     }
 }
 
+function Start-PriceRequests {
+    $script:marketRequest = $null
+    if (-not $useFree) {
+        try { $script:marketRequest = Start-MarketRequest $apiKey $gameMode $fetchTimeoutSec }
+        catch { Write-Warning "Could not start market request: $_" }
+    }
+    if ($freeSourceEnabled) {
+        try { Start-CachedJsonGet "https://json.tarkov.dev/$tarkovDevMode/items" }
+        catch { Write-Warning "Could not start tarkov.dev request: $_" }
+    }
+}
+Start-PriceRequests
+
 # Засев скользящих порогов историей из лога — иначе после каждого рестарта
 # перцентили молчали бы, пока не наберётся histMinObs смен цены.
 $seededCycles = 0
 if ($logEnabled -and ($ini.Keys | Where-Object { $_ -match '^Item\.' } |
         ForEach-Object { $ini[$_]['alert'] } | Where-Object { $_ -match '^[BSbs]?[pP]\d' })) {
-    $seededCycles = Initialize-PriceHistory -Path $logPath
+    $seededCycles = Initialize-PriceHistory -Path $logPath -GameMode $gameMode
 }
 
 # column widths
@@ -852,7 +1118,8 @@ $gutterText = ' ' + ([char]0x2502) + ' '
 
 # lineWidth = window width; slightly wider than content so "  !!" never wraps
 if ($twoColumn) {
-    $lineWidth = [Math]::Min($colWidth * 2 + $gutterText.Length + 4, [Console]::LargestWindowWidth)
+    $desiredWidth = if ($threeColumn) { 3 * $colWidth + 2 * $gutterText.Length + 4 } else { $colWidth * 2 + $gutterText.Length + 4 }
+    $lineWidth = [Math]::Min($desiredWidth, [Console]::LargestWindowWidth)
 } else {
     $lineWidth = [Math]::Min($contentWidth + 4, [Console]::LargestWindowWidth)
 }
@@ -860,6 +1127,7 @@ if ($twoColumn) {
 try {
     if ($twoColumn) {
         $rowsPerSide = [Math]::Max($leftSections.Count, $rightSections.Count)
+        $rowsPerSide = [Math]::Max($rowsPerSide, $lootSections.Count)
         # Reserve extra rows for the alert block below the table -- it can grow
         # well past a couple of lines when many items trigger at once (worse
         # yet when splitTriggers puts them all on one lopsided side). With
@@ -872,11 +1140,20 @@ try {
     } else {
         $h = [Math]::Min([Math]::Ceiling(1.3 * $itemSections.Count) + $separatorSections.Count + 16, [Console]::LargestWindowHeight)
     }
-    $h = [Math]::Max(5, [Math]::Min($h + $windowHeightOffset, [Console]::LargestWindowHeight))
-    $bufW = [Math]::Min($lineWidth + 40, [Console]::LargestWindowWidth)
+    $requestedHeight = if ($windowHeight -gt 0) { $windowHeight } else { $h + $windowHeightOffset }
+    $h = [Math]::Max(5, [Math]::Min($requestedHeight, [Console]::LargestWindowHeight))
+    # A classic console can scroll a buffer wider than the physical screen.
+    $bufW = if ($threeColumn) { $desiredWidth } else { [Math]::Min($lineWidth + 40, [Console]::LargestWindowWidth) }
     if ([Console]::BufferWidth  -lt $bufW) { [Console]::BufferWidth  = $bufW }
-    if ([Console]::BufferHeight -lt $h)    { [Console]::BufferHeight = $h }
-    [Console]::WindowWidth  = $lineWidth
+} catch {}
+try {
+    [Console]::WindowWidth = $lineWidth
+} catch {}
+try {
+    # Keep the entire single-column frame available for vertical scrolling.
+    $bufferHeight = $h
+    if (-not $twoColumn) { $bufferHeight = [Math]::Max([int]$h, 2 * $itemSections.Count + $separatorSections.Count + 8) }
+    if ([Console]::BufferHeight -lt $bufferHeight) { [Console]::BufferHeight = $bufferHeight }
     [Console]::WindowHeight = $h
 } catch {}
 
@@ -897,9 +1174,11 @@ function Write-HeaderClock {
         if ($line.Length -gt $w - 1) { $line = $line.Substring(0, $w - 1) }
         $l0 = [Console]::CursorLeft
         $t0 = [Console]::CursorTop
+        $top = [Console]::WindowTop
         [Console]::SetCursorPosition(0, 0)
         Write-Host $line.PadRight($w - 1) -ForegroundColor DarkGray -NoNewline
         [Console]::SetCursorPosition($l0, $t0)
+        if (-not $twoColumn -and [Console]::WindowTop -ne $top) { [Console]::WindowTop = $top }
     }
     catch { }
 }
@@ -939,7 +1218,14 @@ try {
         $freeItems = $null
         $freeById  = @{}
 
-        if ($freeSourceEnabled) {
+        if ($cycleNo -gt 1) { Start-PriceRequests }
+        if ($freeSourceEnabled -and -not $useFree) {
+            # Paid names already identify items. Join by BSG ID without fetching items_en.
+            $feed = Invoke-CachedJsonGet "https://json.tarkov.dev/$tarkovDevMode/items" -QuotesOnly
+            if ($feed.Status -eq 'notfound') { $freeSourceEnabled = $false }
+            elseif ($feed.Data.data.items) { $freeById = $feed.Data.data.items }
+        }
+        elseif ($freeSourceEnabled) {
             $freeResult = Get-TarkovItemsAllFree -TarkovDevMode $tarkovDevMode
             if ($freeResult -is [hashtable] -and $freeResult.Status -eq 'notfound') {
                 $freeSourceEnabled = $false
@@ -972,13 +1258,23 @@ try {
 
         $apiLabel = if ($useFree) {
             "tarkov.dev free ($gameMode)"
-        } elseif ($freeSourceEnabled) {
+        } elseif ($freeById.Count -gt 0) {
             "tarkov-market.app + tarkov.dev ($gameMode)"
         } else {
             "tarkov-market.app ($gameMode, paid-only)"
         }
 
         if (-not $fetchError) {
+            $script:nameIndex = @{}
+            $catalog = if ($useFree) { $freeItems } else { $allItems }
+            foreach ($item in $catalog) {
+                foreach ($name in $item.name, $item.shortName) {
+                    if (-not $name) { continue }
+                    if (-not $script:nameIndex.ContainsKey($name)) { $script:nameIndex[$name] = [Collections.Generic.List[object]]::new() }
+                    $script:nameIndex[$name].Add($item)
+                    if ($item.name -eq $item.shortName) { break }
+                }
+            }
             foreach ($section in $itemSections) {
                 $cfg       = $ini[$section]
                 $label     = if ($cfg['label']) { $cfg['label'] } else { $section -replace '^Item\.', '' }
@@ -1010,11 +1306,25 @@ try {
                 if ($useFree) {
                     $apiItems = if ($freeItems) { Find-TarkovItemLocal -AllItems $freeItems -Query $query } else { $null }
                 }
+                elseif ($cfg['bsgId'] -and -not $script:nameIndex.ContainsKey($query) -and $freeById.ContainsKey($cfg['bsgId'])) {
+                    # New items can appear on tarkov.dev before the market catalog lists them.
+                    $quote = $freeById[$cfg['bsgId']]
+                    if ($quote.lastLowPrice -le 0) { continue }
+                    $apiItems = Merge-PriceSources -PaidItem $null -FreeItem @{
+                        name = $query
+                        price = $quote.lastLowPrice
+                        avg24hPrice = $quote.avg24hPrice
+                        updated = $quote.updated
+                    }
+                }
                 else {
                     $paidMatches = Find-TarkovItemLocal -AllItems $allItems -Query $query
                     if ($paidMatches) {
                         $apiItems = @($paidMatches | ForEach-Object {
-                            $free = if ($_.bsgId -and $freeById.ContainsKey($_.bsgId)) { $freeById[$_.bsgId] } else { $null }
+                            $quote = if ($_.bsgId -and $freeById.ContainsKey($_.bsgId)) { $freeById[$_.bsgId] } else { $null }
+                            $free = if ($quote.lastLowPrice -gt 0) {
+                                @{ price = $quote.lastLowPrice; avg24hPrice = $quote.avg24hPrice; updated = $quote.updated }
+                            } else { $null }
                             Merge-PriceSources -PaidItem $_ -FreeItem $free
                         })
                     }
@@ -1031,6 +1341,7 @@ try {
                 }
 
                 $currentPrice = [long]$apiItem.price
+                if ($currentPrice -le 0) { continue }
                 $updatedAgo   = Format-UpdatedAgo $apiItem.updated
 
                 $prevPrice = $lastPrices[$section]
@@ -1049,25 +1360,49 @@ try {
                 $triggered   = $false
                 $targetPrice = $null
                 $targetNote  = ''
+                $targetCalculated = $false
 
                 if ($alertVal -match '^[pP](\d+(?:\.\d+)?)$') {
                     # Скользящий порог: alert = Bp10 значит «цена в 10% самых
                     # дешёвых относительно якоря за последнее окно».
                     $q  = [double]$Matches[1]
-                    $pv = Get-ResidualPercentile -Label $label -Percentile $q -AvgSource $avgSource
-                    if ($null -eq $pv -or -not $refAvg -or $refAvg -le 0) {
-                        $have = 0
-                        if ($script:priceHistory[$label]) { $have = $script:priceHistory[$label].Count }
-                        $targetNote = "p$([int]$q) $have/$(Get-PercentileMinObs -Percentile $q)"
-                    }
-                    else {
-                        $targetPrice = [long]($refAvg * (1.0 + $pv / 100.0))
-                        if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
-                        else                    { $triggered = $currentPrice -gt $targetPrice }
+                    $have = 0
+                    if ($script:adaptivePrices -and $q -gt 0 -and $q -lt 100) {
+                        $history = $script:priceHistory[$label]
+                        $cutoff = [datetime]::Now.AddDays(-$script:histMaxDays)
+                        while ($history.Count -gt 0 -and $history[0].t -lt $cutoff) { $history.RemoveAt(0) }
+                        $have = $history.Count
+                        $need = Get-PercentileMinObs $q
+                        if ($have -ge $need) {
+                            $targetPrice = [PriceWindow]::Target($history.price, $script:histPoints, $q, ($direction -eq 'B'))
+                            if ($direction -eq 'S' -and $refAvg -gt 0 -and $cfg['minPremiumPct'] -match '^\d+(?:\.\d+)?$') {
+                                $floor = [long]($refAvg * (1 + [double]$cfg['minPremiumPct'] / 100))
+                                $targetPrice = [Math]::Max([long]$targetPrice, $floor)
+                            }
+                        } else { $targetNote = "$have/$need" }
+                        if ($targetPrice -gt 0) {
+                            $targetCalculated = $true
+                            if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
+                            else { $triggered = $currentPrice -gt $targetPrice }
+                        }
+                    } else {
+                        $pv = Get-ResidualPercentile -Label $label -Percentile $q -AvgSource $avgSource -ValidCount ([ref]$have)
+                        if ($null -eq $pv -or -not $refAvg -or $refAvg -le 0) {
+                            $targetNote = if ($refAvg -gt 0) {
+                                "$([char]0x2014) $have/$(Get-PercentileMinObs -Percentile $q)"
+                            } else { 'no avg' }
+                        }
+                        else {
+                            $targetPrice = [long]($refAvg * (1.0 + $pv / 100.0))
+                            $targetCalculated = $true
+                            if ($direction -eq 'B') { $triggered = $currentPrice -lt $targetPrice }
+                            else                    { $triggered = $currentPrice -gt $targetPrice }
+                        }
                     }
                 }
                 elseif ($alertVal -match '^(\d+(?:\.\d+)?)%$') {
                     $pct = [double]$Matches[1]
+                    $targetCalculated = $true
                     if ($direction -eq 'B') {
                         $targetPrice = [long]($refAvg * (1.0 - $pct / 100.0))
                         $triggered   = $currentPrice -lt $targetPrice
@@ -1091,6 +1426,7 @@ try {
                 $targetOverride = $cfg['target']
                 if ($targetOverride -and $targetOverride -match '^\d+$') {
                     $targetPrice = [long]$targetOverride
+                    $targetCalculated = $false
                 }
 
                 # ── colors ───────────────────────────────────────────────────────
@@ -1119,6 +1455,7 @@ try {
                     priceColor   = $priceColor
                     targetPrice  = $targetPrice
                     targetNote   = $targetNote
+                    targetCalculated = $targetCalculated
                     targetColor  = $targetColor
                     diffLabel    = $diffLabel
                     diffColor    = $diffColor
@@ -1172,8 +1509,9 @@ try {
         if (-not $fetchError) { $lastDataStamp = $timestamp }
         wh "$headerBase | every ${checkIntervalSec}s | Ctrl+C" DarkGray
 
-        $mid   = " $timestamp "
-        $sides = [Math]::Floor(($lineWidth - $mid.Length) / 2)
+        $mid   = " $timestamp | * calculated target | n/N history "
+        # Reserve the final cell to avoid automatic line wrapping.
+        $sides = [Math]::Max(0, [int][Math]::Floor(($lineWidth - 1 - $mid.Length) / 2))
         wh (($dash * $sides) + $mid + ($dash * $sides)) DarkGray
 
         if ($fetchError) {
@@ -1184,7 +1522,10 @@ try {
             continue
         }
 
-        if (-not $twoColumn) {
+        if ($threeColumn) {
+            Write-PricePanels
+        }
+        elseif (-not $twoColumn) {
             Write-ColumnHeader
 
             foreach ($section in $displaySections) {
@@ -1235,7 +1576,10 @@ try {
 
         $alertRightCol   = $colWidth + $gutterText.Length
         $alertsTwoColumn = $twoColumn -and ($splitTriggers -or $alertWrapAfter -gt 0)
-        if ($alerts.Count -eq 0) {
+        if ($threeColumn) {
+            Write-PanelAlerts
+        }
+        elseif ($alerts.Count -eq 0) {
             if ($alertsTwoColumn) {
                 wh "  no good deals :(" DarkGray -NoNewline
                 [Console]::CursorLeft = $alertRightCol
@@ -1263,6 +1607,9 @@ try {
 
                 for ($i = 0; $i -lt $maxRows; $i++) {
                     $x = 0
+                    if ($i -eq 0 -and $buyAlerts.Count -eq 0) {
+                        wh "  no good deals :(" DarkGray -NoNewline
+                    }
                     foreach ($c in $buyLayout.Columns) {
                         [Console]::CursorLeft = $x
                         Set-DebugCursorLeft $x
@@ -1270,6 +1617,11 @@ try {
                         $x += $buyLayout.ColWidth
                     }
                     $x = $alertRightCol
+                    if ($i -eq 0 -and $sellAlerts.Count -eq 0) {
+                        [Console]::CursorLeft = $x
+                        Set-DebugCursorLeft $x
+                        wh "  no good deals :(" DarkGray -NoNewline
+                    }
                     foreach ($c in $sellLayout.Columns) {
                         [Console]::CursorLeft = $x
                         Set-DebugCursorLeft $x
@@ -1285,22 +1637,24 @@ try {
                 $maxAlerts   = [Math]::Max($leftAlerts.Count, $rightAlerts.Count)
                 for ($i = 0; $i -lt $maxAlerts; $i++) {
                     if ($i -lt $leftAlerts.Count)  { Write-Alert $leftAlerts[$i]  -NoNewline }
+                    elseif ($i -eq 0) { wh "  no good deals :(" DarkGray -NoNewline }
                     [Console]::CursorLeft = $alertRightCol
                     Set-DebugCursorLeft $alertRightCol
                     if ($i -lt $rightAlerts.Count) { Write-Alert $rightAlerts[$i] -NoNewline }
+                    elseif ($i -eq 0) { wh "  no good deals :(" DarkGray -NoNewline }
                     wh ""
                 }
             }
             else {
                 foreach ($a in $alerts) { Write-Alert $a }
             }
-            if ($freshAlerts.Count -gt 0 -and $volume -gt 0) {
-                if (Test-Path $soundFile) {
-                    try   { Play-SoundWithVolume -FilePath $soundFile -Volume $volume }
-                    catch { Write-Warning "  Could not play sound: $_" }
-                }
-                else { Write-Warning "  Sound file not found: $soundFile" }
+        }
+        if ($freshAlerts.Count -gt 0 -and $volume -gt 0) {
+            if (Test-Path $soundFile) {
+                try   { Play-SoundWithVolume -FilePath $soundFile -Volume $volume }
+                catch { Write-Warning "  Could not play sound: $_" }
             }
+            else { Write-Warning "  Sound file not found: $soundFile" }
         }
         Complete-DebugFrame -Timestamp $timestamp
         Wait-Cycle -Seconds $checkIntervalSec -Base $headerBase -CycleNo $cycleNo -Suffix "data $lastDataStamp"

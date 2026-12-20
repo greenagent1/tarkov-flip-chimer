@@ -10,19 +10,17 @@ It polls prices on a configurable interval and plays a **chime** sound the momen
 - **Live dashboard** — scrolling console table with current price, target, Diff%, 24h average, and time since last update
 - **Duplicate suppression** — the chime fires again only when the price actually changes, not every poll cycle
 - **Free mode** — works out of the box via [tarkov.dev](https://tarkov.dev) with no account required
-- **Game modes** — track PvP, PvE, or PvP Season (`gameMode = pvp | pve | pvps`) prices
+- **Game modes** — separate watchlists and alert thresholds for PvP, PvE and PvP Season
 
-## Will I get banned?
+## How prices are collected
 
-No. This tool never touches the game process — it calls public price APIs in a background terminal window.
-
-For context: [RatScanner](https://ratscanner.com) overlays real-time item data directly on top of the Tarkov window by reading the screen, and even that has never resulted in bans. This tool is strictly less invasive — it only reads a website.
+The script requests prices from APIs and displays them in a separate console. It does not read game memory or control the game client.
 
 ## Requirements
 
 - Windows 10 / 11
 - PowerShell 5.1 or later (ships with Windows)
-- *(Optional)* A paid API key from [tarkov-market.com/dev/api](https://tarkov-market.com/dev/api) for faster, more reliable data and 7-day averages. Required if you want `gameMode = pvps` before tarkov.dev adds season data
+- *(Optional)* A paid API key from [tarkov-market.com/dev/api](https://tarkov-market.com/dev/api) for faster, more reliable data and 7-day averages. PvP Season requires a key if season data is unavailable on tarkov.dev at startup.
 
 ## Quick start
 
@@ -52,22 +50,40 @@ For context: [RatScanner](https://ratscanner.com) overlays real-time item data d
 
 4. **Run** — double-click `run.bat` (or open a terminal and run `.\Check-TarkovPrices.ps1`).
 
+## Choosing a mode
+
+`run.bat` opens the mode selector. Press a number within **2 seconds**. The selection takes effect immediately. Press Enter or wait to start PvP.
+
+| Key | Mode | Config | Skip the prompt |
+|---|---|---|---|
+| 1 | PvP | `config.pvp.ini` | `.\run.bat pvp` |
+| 2 | PvE | `config.pve.ini` | `.\run.bat pve` |
+| 3 | PvP Season | `config.pvps.ini` | `.\run.bat pvps` |
+
+To use a separate watchlist, copy `config.ini` to the corresponding filename. The monitor reads one complete file. If the mode file is missing, it tries `config.pvp.ini`, then `config.ini`. The selected mode takes precedence over any old `gameMode` setting.
+
+You can also skip the prompt in PowerShell with `.\Check-TarkovPrices.ps1 -Mode pve`, for example.
+
 ## Configuration reference
 
 ### `[General]`
 
+The table shows defaults for omitted keys. The sample config sets the polling interval to 61 seconds and the volume to 5.
+
 | Key | Default | Description |
 |---|---|---|
 | `apiKey` | — | tarkov-market.com API key. Leave blank or as placeholder to use tarkov.dev for free |
-| `checkIntervalSecs` | `61` | Seconds between API polls |
-| `gameMode` | `pvp` | `pvp`, `pve`, or `pvps` (PvP Season). tarkov.dev doesn't have PvP Season data yet, so `pvps` runs paid-only (tarkov-market.app) until it does — the tool probes for it automatically at startup and picks it up once it appears |
-| `tarkovDevMode` | (auto) | Advanced/optional: override which `json.tarkov.dev/<mode>/` path feeds the free source, if the automatic `gameMode` mapping ever picks the wrong one |
-| `soundFile` | `alert.wav` | Path to the chime sound (relative to the script folder) |
-| `volume` | `5` | Playback volume 0–100 |
+| `checkIntervalSecs` | `300` | Seconds between API polls |
+| `tarkovDevMode` | (auto) | Override the free feed path at `json.tarkov.dev/<mode>/` for the mode named in the filename. In a shared `config.ini`, the legacy `gameMode` field identifies which mode the override applies to (default `pvp`). |
+| `soundFile` | `tarkov-prices.ico` | Icon for a `run.bat` shortcut. In the shortcut properties, select **Change Icon** and choose this file. |
+| `chime.wav` | Path to the chime sound (relative to the script folder) |
+| `volume` | `80` | Playback volume 0–100. Only active alerts play a sound on startup. Zero mutes all sounds. Use 8/16-bit PCM WAV. |
+| `paidOnly` | `no` | With an API key, use only tarkov-market.app and skip free quotes in the log. |
+| `windowHeight` | auto | Set the console height in rows at startup, e.g. `windowHeight = 80`. A positive integer overrides `windowHeightOffset` and is limited to 5 rows minimum and the console maximum. Leave blank or set to `0` for automatic sizing. |
 | `windowHeightOffset` | `0` | Adjust auto-computed console window height in rows. Negative shrinks (e.g. `-7`), positive grows (e.g. `+3`). |
 | `debug` | `no` | `yes` mirrors every rendered frame (table + alerts, no colors) to `debugFile` — useful for diagnosing bad data or misaligned columns without needing to screenshot the console |
 | `debugFile` | `analytics/debug-console.txt` | Path for the debug mirror log (relative to the script folder) |
-| `alertWrapAfter` | off | Two-column mode only (see `[Column.Break]`). Applies symmetrically to both the buy and sell side — see below |
+| `alertWrapAfter` | off | Wrap alerts within each column in two- or three-column mode. |
 | `splitTriggers` | `no` | Two-column mode only. Applies symmetrically to both sides — see below |
 
 ### `[Item.<Label>]`
@@ -99,17 +115,19 @@ price starts drifting — fresh wipe, an item bleeding down for weeks or ramping
 goes stale: the alert either never clears or never fires.
 
 `Bp10` takes the 10th percentile of the price's deviation from `avgSource` over the item's own
-recent history and recomputes it every cycle, so the alert rate stays at what you asked for
-regardless of drift.
+recent history and recomputes it every cycle. Actual alert frequency depends on the market.
 
 History is seeded from the log (`[Logging] path`) at startup and kept in memory afterwards. The
 window is configured in `[General]`:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `adaptivePrices` | `no` | Use price levels and adjust the percentile using the last 20–32 baseline checks. Until enough observations accumulate, Target shows the count and alerts stay off. Set `minPremiumPct = 3` on a sell item to require at least 3% above the reference. |
 | `historyPoints` | `60` | how many recent **price changes** to keep per item |
 | `historyMaxDays` | `7` | and no older than this many days |
-| `historyMinObs` | `20` | below this the item never triggers and shows `p10 14/20` in the Target column |
+| `historyMinObs` | `20` | Minimum observations. `— 14/20` means 14 valid changes so far, with no active threshold yet. |
+
+In Target, `50,000*` marks a calculated price (percentile or percentage). Fixed prices have no star.
 
 Only price changes count: an offer that sits unchanged for an hour would otherwise dominate the
 whole distribution.
@@ -233,6 +251,8 @@ color = #8B6914
 
 ### `[Column.Break]`
 
+Add `[Column.Loot]` after `[Column.Break]` to put the remaining sections and their alerts in a third column.
+
 Optional. If present, splits the output into two side-by-side columns separated by a vertical bar (`│`) — sections above this line render in the left column, sections below render in the right. Useful when the item list is long: window becomes ~2× wider and ~2× shorter. Without `[Column.Break]`, single-column layout is used. This section holds no keys of its own — its presence (and position in the file) is what triggers two-column mode.
 
 The bottom alert list's layout is controlled by `alertWrapAfter` and `splitTriggers` in **`[General]`**, not here — they describe the alert list as a whole and apply symmetrically to both the buy and sell side, so they don't belong to "the right column". They only take effect once `[Column.Break]` is present. Checked in this order:
@@ -269,7 +289,7 @@ Optional. When enabled, appends a JSON Lines entry per cycle to a log file. A ne
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `no` | `yes` to turn the JSON log on |
-| `path` | `prices.log.jsonl` | Log file path, relative to the script folder |
+| `path` | `analytics/prices.log.jsonl` | Path relative to the script folder. In names like `prices.pvp.log.jsonl`, the selected mode replaces `pvp`, `pve` or `pvps`. When loading history from a shared log, the monitor skips entries tagged with another mode. |
 | `maxEntries` | — | On startup, keep at most N most recent lines (empty = no limit) |
 | `maxSizeKB` | — | On startup, trim oldest lines so the file fits in N KB (empty = no limit). Both can be set; whichever is more strict wins |
 
@@ -287,6 +307,7 @@ maxSizeKB  = 1024
 | `Check-TarkovPrices.ps1` | Main monitoring script |
 | `run.bat` | Launches the monitor |
 | `config.example.ini` | Config template — copy to `config.ini` and edit |
+| `tarkov-prices.ico` | Icon for a `run.bat` shortcut. In the shortcut properties, select **Change Icon** and choose this file. |
 | `chime.wav` | Default alert sound |
 
 ## License

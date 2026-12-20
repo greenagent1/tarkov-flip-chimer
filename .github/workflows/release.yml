@@ -17,15 +17,19 @@ jobs:
       - name: Resolve version
         run: |
           VERSION=$(grep -m1 -oE '^; version = .*' config.example.ini | sed 's/^; version = //' | tr -d '[:space:]')
-          if [ -z "$VERSION" ]; then VERSION="0.0"; fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Missing or invalid version in config.example.ini"
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Build zip
         run: |
           ZIP_NAME="tarkov-flip-chimer-v${VERSION}.zip"
-          zip "$ZIP_NAME" \
+          zip -MM "$ZIP_NAME" \
             Check-TarkovPrices.ps1 \
             run.bat \
+            tarkov-prices.ico \
             config.example.ini \
             chime.wav \
             README.md \
